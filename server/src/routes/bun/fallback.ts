@@ -10,6 +10,7 @@ import {
 } from '../../services/router.js';
 import type { RoutingStrategy, RoutingWeights, KeySelectionStrategy, PeakHoursConfig } from '../../services/scoring.js';
 import { jsonResponse } from '../../lib/json.js';
+import { parseBudget } from '../../lib/budget.js';
 
 export async function fallbackRoute(req: Request, url: URL): Promise<Response> {
   const path = url.pathname;
@@ -57,6 +58,7 @@ export async function fallbackRoute(req: Request, url: URL): Promise<Response> {
         rpmLimit: r.rpm_limit,
         rpdLimit: r.rpd_limit,
         monthlyTokenBudget: r.monthly_token_budget,
+        monthlyTokenBudgetTokens: parseBudget(r.monthly_token_budget),
         keyCount: keyCountMap.get(r.platform) ?? 0,
       };
     });

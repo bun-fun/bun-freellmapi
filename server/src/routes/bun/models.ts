@@ -1,6 +1,7 @@
 import { getDb } from '../../db/index.js';
 import { hasProvider } from '../../providers/index.js';
 import { jsonResponse } from '../../lib/json.js';
+import { parseBudget } from '../../lib/budget.js';
 
 export async function modelsRoute(req: Request, _url: URL): Promise<Response> {
   const url = new URL(req.url);
@@ -38,6 +39,7 @@ export async function modelsRoute(req: Request, _url: URL): Promise<Response> {
       tpmLimit: m.tpm_limit,
       tpdLimit: m.tpd_limit,
       monthlyTokenBudget: m.monthly_token_budget,
+      monthlyTokenBudgetTokens: parseBudget(m.monthly_token_budget),
       contextWindow: m.context_window,
       enabled: m.enabled === 1,
       fallbackEnabled: m.fallback_enabled === 1,
