@@ -10,7 +10,7 @@ import { assessProviderUrl } from '../../lib/url-guard.js';
 import { discoverEndpointModels, probeEndpointModel, classifyModelId, ModelDiscoveryError } from '../../services/model-discovery.js';
 import { discoverNativePlatformModels } from '../../services/native-model-discovery.js';
 import { clearCooldownsForKey, getActiveCooldownsForKeys } from '../../services/ratelimit.js';
-import { registerCustomChatModels, type CustomModelEntry } from '../../services/custom-model-register.js';
+import { registerCustomChatModels, registerCustomModels, type CustomModelEntry } from '../../services/custom-model-register.js';
 import { registerCustomMediaModel } from '../../services/custom-media-register.js';
 import { probeEmbeddingDimensions, registerCustomEmbeddingModel } from '../../services/embeddings.js';
 import { parseKeysFromFile, stripTrailingCommas, stripJsoncComments } from '../../lib/key-parser.js';
@@ -392,6 +392,72 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
     });
 
     return jsonResponse(keys);
+  }
+
+  // ── POST /api/keys/custom — register a custom OpenAI-compatible endpoint ──
+  // Body: { baseUrl, model?, models?, apiKey?, label?, displayName?, keyId? }
+  // Creates (or reuses) an api_keys row with platform='custom' and registers
+  // the supplied model(s) as custom endpoint models (#117, #212, #619, #651).
+  if (path === '/api/keys/custom' && req.method === 'POST') {
+    try {
+      const body = await req.json() as Record<string, unknown>;
+      const baseUrlRaw = body.baseUrl;
+      if (typeof baseUrlRaw !== 'string' || !baseUrlRaw.trim()) {
+        return jsonResponse({ error: { message: 'baseUrl is required' } }, 400);
+      }
+
+      // SSRF guard — reject cloud metadata / link-local / private ranges.
+      const rejection = await rejectUnsafeBaseUrl(baseUrlRaw);
+      if (rejection) return rejection;
+
+      const baseUrl = normalizeBaseUrl(baseUrlRaw);
+      const apiKey = typeof body.apiKey === 'string' && body.apiKey.trim() || undefined;
+      const label = typeof body.label === 'string' && body.label.trim() || undefined;
+      const displayName = typeof body.displayName === 'string' && body.displayName.trim() || undefined;
+      const pinnedKeyId = typeof body.keyId === 'number' && body.keyId > 0 ? body.keyId : undefined;
+
+      // Collect model ids from `model` (string) or `models` (string[]).
+      const rawModels: string[] = [];
+      if (typeof body.model === 'string' && body.model.trim()) rawModels.push(body.model.trim());
+      if (Array.isArray(body.models)) {
+        for (const m of body.models) {
+          if (typeof m === 'string' && m.trim()) rawModels.push(m.trim());
+        }
+      }
+
+      if (rawModels.length === 0) {
+        return jsonResponse({ error: { message: 'at least one model (model or models) is required' } }, 400);
+      }
+
+      // Deduplicate.
+      const uniqueModels = [...new Set(rawModels)];
+
+      const db = getDb();
+      const entries: CustomModelEntry[] = uniqueModels.map(m => ({
+        modelId: m,
+        displayName: displayName ?? null,
+      }));
+
+      const { keyId, registered } = registerCustomModels(db, baseUrl, apiKey, label, pinnedKeyId, entries);
+
+      return jsonResponse({
+        success: true,
+        platform: 'custom',
+        baseUrl,
+        keyId,
+        model: registered[0]?.model ?? uniqueModels[0],
+        models: registered.map(r => ({
+          model: r.model,
+          displayName: r.displayName,
+          supportsTools: r.supportsTools,
+          supportsVision: r.supportsVision,
+          created: r.created,
+        })),
+        created: registered.some(r => r.created),
+      }, 201);
+    } catch (err: any) {
+      return jsonResponse({ error: { message: err.message } }, 400);
+    }
   }
 
     // Add a key
