@@ -132,6 +132,7 @@ interface KeyRow {
   proxy_encrypted: string | null;
   proxy_iv: string | null;
   proxy_auth_tag: string | null;
+  label: string | null;
 }
 
 // Chain row joined with the model fields the bandit needs to score it.
@@ -195,6 +196,8 @@ export interface RouteResult {
    * path simply mean "no override".
    */
   proxyUrl?: string;
+  // The operator's own name for the key that serves this route (#913).
+  keyLabel?: string | null;
   // Daily limits for this model, so a 429 handler can tell a genuine daily
   // exhaustion (escalate the cooldown) from a transient per-minute spike.
   rpdLimit: number | null;
@@ -326,6 +329,12 @@ export function getAllPenalties(): Array<{ modelDbId: number; count: number; pen
     }
   }
   return result.sort((a, b) => b.penalty - a.penalty);
+}
+
+export function clearAllPenalties(): number {
+  const count = getAllPenalties().length;
+  rateLimitPenalties.clear();
+  return count;
 }
 
 // ── Routing strategy (persisted) ────────────────────────────────────────────
@@ -1366,6 +1375,7 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
       keyId: key.id,
       // Decrypted once here, at the point the row is already in hand (#590).
       proxyUrl: decryptProxyUrl(key),
+      keyLabel: key.label ?? null,
       platform: entry.platform,
       displayName: entry.display_name,
       endpointScope: entry.endpoint_scope ?? '',
@@ -1393,12 +1403,17 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
  *
  * Used by the retry loops to decide whether a single key's 429 should demote the
  * WHOLE model (the model-level 429 penalty). It should not: the per-key cooldown
- * already isolates the failing key, so demoting the model while a sibling key can
- * still serve it wrongly sinks a healthy model in the scorer (#454). We only
- * record the model-level hit when this returns false — i.e. the 429 exhausted the
- * model, not just one of its keys.
- */
-export function hasOtherUsableKey(modelDbId: number, excludingKeyId: number, skipKeys?: Set<string>): boolean {
+* already isolates the failing key, so demoting the model while a sibling key can
+   * still serve it wrongly sinks a healthy model in the scorer (#454). We only
+   * record the model-level hit when this returns false — i.e. the 429 exhausted the
+   * model, not just one of its keys.
+   */
+ export function hasUsableKeyForModel(modelDbId: number): boolean {
+   // Key ids are AUTOINCREMENT and start at 1, so -1 excludes nothing.
+   return hasOtherUsableKey(modelDbId, -1);
+ }
+
+ export function hasOtherUsableKey(modelDbId: number, excludingKeyId: number, skipKeys?: Set<string>): boolean {
   const db = getDb();
   const m = db.prepare(`
     SELECT platform, model_id, rpm_limit, rpd_limit, tpm_limit, tpd_limit, key_id

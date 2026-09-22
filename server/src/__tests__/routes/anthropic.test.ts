@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vite
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
+import { addToActiveChain } from '../helpers/chain.js';
 import { encrypt } from '../../lib/crypto.js';
 import { setUnifyEnabled, setUnifyOverrides } from '../../services/model-groups.js';
 import { getRoutingStrategy, setRoutingStrategy, type RoutingStrategy } from '../../services/router.js';
@@ -513,11 +514,11 @@ describe('Anthropic-compatible /v1/messages', () => {
   });
 
   // ── Same-model cross-provider failover (#932) ────────────────────────────
-  // A pinned /v1/messages request previously preferred exactly ONE catalog row,
-  // so when that provider rate-limited, the fallback loop walked the rest of
-  // the chain and answered with a DIFFERENT model. Every other surface already
-  // routes a pinned id over its unified model group as a strict chain; these
-  // tests hold /v1/messages to the same contract.
+  // Reported by stephenzwj: a pinned /v1/messages request preferred exactly ONE
+  // catalog row, so when that provider rate-limited, the fallback loop walked
+  // the rest of the chain and answered with a DIFFERENT model. Every other
+  // surface already routes a pinned id over its unified model group as a strict
+  // chain; these tests hold /v1/messages to the same contract.
   describe('same-model cross-provider failover (#932)', () => {
     const SHARED = 'shared-fallback-model';
     const UNRELATED = 'unrelated-test-model';
@@ -535,6 +536,7 @@ describe('Anthropic-compatible /v1/messages', () => {
       `).run(platform, modelId, displayName);
       const id = Number(info.lastInsertRowid);
       db.prepare('INSERT INTO fallback_config (model_db_id, priority, enabled) VALUES (?, ?, 1)').run(id, priority);
+      addToActiveChain(id, priority);
       return id;
     }
 
@@ -656,4 +658,5 @@ describe('Anthropic-compatible /v1/messages', () => {
       expect(headers.get('x-routed-via')).toBe(`cerebras/${UNRELATED}`);
     });
   });
+
 });

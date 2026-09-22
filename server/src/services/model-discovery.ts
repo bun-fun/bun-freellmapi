@@ -314,10 +314,12 @@ function toDiscovered(entry: unknown): DiscoveredModel | null {
     const id = entry.trim();
     if (!id) return null;
     const bare: DiscoveredModel = { id, ownedBy: null };
-    const bareKind = classifyModelId(id);
-    if (bareKind !== undefined) bare.kind = bareKind;
     const bareVision = visionFromId(id);
     if (bareVision !== undefined) bare.vision = bareVision;
+    if (bareVision !== true) {
+      const bareKind = classifyModelId(id);
+      if (bareKind !== undefined) bare.kind = bareKind;
+    }
     return bare;
   }
   const record = asRecord(entry);
@@ -432,14 +434,15 @@ function upstreamMessage(bodyText: string): string | null {
 }
 
 /**
- * Ask ANY OpenAI-compatible provider (native platform or custom endpoint) what
- * it serves. Reuses the provider adapter's own catalog fetch (auth header,
- * proxy, timeout, quota bookkeeping) rather than re-implementing an HTTP call
- * here. The caller supplies the provider — a native registered provider (longcat
- * and friends) or the ephemeral custom provider built by discoverEndpointModels.
+ * Ask a registered OpenAI-compatible provider what it serves. Reuses the
+ * provider adapter's own catalog fetch (auth header, proxy, timeout, quota
+ * bookkeeping) rather than re-implementing an HTTP call here. The caller
+ * supplies the provider — a native registered provider (longcat and friends)
+ * or the ephemeral custom provider built by discoverEndpointModels.
  */
 export async function discoverProviderModels(provider: OpenAICompatProvider, apiKey: string): Promise<DiscoveredModel[]> {
   const baseUrl = provider.modelsUrl.replace(/\/models$/, '');
+
   let res: Response;
   try {
     res = await provider.fetchModelCatalog(apiKey);
@@ -578,7 +581,6 @@ export async function probeEndpointModel(
     const reason = isAbortLikeError(err) ? 'timed out' : ((err as Error)?.message ?? 'unknown error');
     throw new ModelDiscoveryError(502, `Probe request to ${modelId} failed: ${reason}`);
   }
-
   // Stop the clock HERE. `latencyMs` is the endpoint's per-request round trip
   // — it feeds the bandit's speed axis and the operator's toast — so it must
   // measure the ping alone. Reading it after the capability probes below would

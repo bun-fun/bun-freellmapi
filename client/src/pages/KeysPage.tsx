@@ -12,6 +12,7 @@ import { QuotaSignalsSection } from '@/components/keys/quota-signals-section'
 import { UnifiedKeySection } from '@/components/keys/unified-key-section'
 import { ClientProfilesSection } from '@/components/keys/client-profiles-section'
 import { ProxySettingsSection } from '@/components/keys/proxy-settings-section'
+import { BackupsSection } from '@/components/keys/backups-section'
 import { AnthropicSection } from '@/components/keys/anthropic-section'
 import { ProviderList } from '@/components/keys/provider-list'
 import { ProviderChecklistSection } from '@/components/keys/provider-checklist-section'
@@ -104,6 +105,7 @@ export default function KeysPage() {
             <UnifiedKeySection />
             <ClientProfilesSection />
             <ProxySettingsSection />
+            <BackupsSection />
           </>
         )}
 
@@ -111,7 +113,7 @@ export default function KeysPage() {
         {tab === 'agents' && <AgentCompatibilitySection />}
 
         {tab === 'quotaSignals' && (
-          <QuotaSignalsSection states={(healthData?.quotaStates ?? []).slice(0, 24)} />
+          <QuotaSignalsSection states={healthData?.quotaStates ?? []} />
         )}
 
         {tab === 'providers' && (

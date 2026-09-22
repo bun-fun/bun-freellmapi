@@ -193,6 +193,66 @@ export function peakAdjustedWeights(
   };
 }
 
+// ── Task-type weight bias (#1127) ─────────────────────────────────────────
+// A coding turn is quality-sensitive, a chat turn is budget/speed-sensitive.
+// When a request declares (or derives) a task type, move part of one axis onto
+// the other — code: speed → intelligence, chat: intelligence → speed. The
+// deltas are deliberately conservative and the whole thing is opt-in: no
+// header (or `auto` with no code signal) leaves the preset weights untouched.
+export const TASK_WEIGHT_SHARE = 0.3;
+
+/**
+ * Presets exempt from the task-type bias.
+ *
+ * The same reasoning as `PEAK_EXEMPT_STRATEGIES` (see above), plus `custom`:
+ * `fastest` and `reliable` are the ends of the axis an operator picks when they
+ * have already decided which end they want, and rewriting them turns one preset
+ * into a noisy copy of another; `custom` is the operator's hand-set sliders, the
+ * one weight vector they typed themselves, so a per-request header must not move
+ * it. The bias therefore applies only to the mixed presets (`balanced`,
+ * `smartest`). `priority` never reaches here — it has no weight vector at all.
+ */
+export const TASK_EXEMPT_STRATEGIES: readonly RoutingStrategy[] = [...PEAK_EXEMPT_STRATEGIES, 'custom'];
+
+/** Whether this strategy opts out of the task-type bias (see above). */
+export function isTaskExemptStrategy(strategy: RoutingStrategy): boolean {
+  return TASK_EXEMPT_STRATEGIES.includes(strategy);
+}
+
+export function taskAdjustedWeights(
+  base: RoutingWeights,
+  task: 'code' | 'chat',
+  strategy: RoutingStrategy,
+  share = TASK_WEIGHT_SHARE,
+): { weights: RoutingWeights; adjusted: boolean } {
+  if (isTaskExemptStrategy(strategy)) return { weights: base, adjusted: false };
+  // share 0 disables the bias entirely — an operator-set value of 0 means "keep
+  // the preset weights for this task type".
+  if (share <= 0) return { weights: base, adjusted: false };
+  if (task === 'code') {
+    const shift = base.speed * share;
+    if (shift <= 0) return { weights: base, adjusted: false };
+    return {
+      weights: {
+        reliability: base.reliability,
+        speed: base.speed - shift,
+        intelligence: base.intelligence + shift,
+      },
+      adjusted: true,
+    };
+  }
+  const shift = base.intelligence * share;
+  if (shift <= 0) return { weights: base, adjusted: false };
+  return {
+    weights: {
+      reliability: base.reliability,
+      speed: base.speed + shift,
+      intelligence: base.intelligence - shift,
+    },
+    adjusted: true,
+  };
+}
+
 // ── Reliability ───────────────────────────────────────────────────────────
 // Beta(1,1) prior = uniform: an unseen model is genuinely uncertain, not assumed
 // good or bad. With decay-weighted pseudo-counts the alpha/beta are continuous.
@@ -349,15 +409,68 @@ export function intelligenceScore(composite: number, min: number, max: number): 
 // Multiplier that stays at 1 while a model has comfortable monthly headroom and
 // ramps down to a floor as it approaches its free-tier cap, so we stop steering
 // traffic at a model we're about to burn out. Unknown budget (0) → no opinion.
+// Thresholds are tunable per-instance (#899): callers may pass explicit
+// rampStart/floor, and the defaults below are the historical behavior (start
+// protecting at 20% remaining, floor at 10% of the score). Router wires these
+// to persisted settings so operators can tune without a code change.
 export const HEADROOM_FLOOR = 0.1;
 export const HEADROOM_RAMP_START = 0.2; // start protecting at 20% remaining
 
-export function headroomFactor(usedTokens: number, budgetTokens: number): number {
+export interface HeadroomThresholds {
+  /** Remaining-budget fraction at which demotion begins (0..1). */
+  rampStart?: number;
+  /** Score floor while a model is at 0 remaining budget (0..1). */
+  floor?: number;
+}
+
+export function headroomFactor(usedTokens: number, budgetTokens: number, opts?: HeadroomThresholds): number {
   if (!budgetTokens || budgetTokens <= 0) return 1; // unknown budget → no opinion
-  const remaining = Math.max(0, 1 - usedTokens / budgetTokens);
-  if (remaining >= HEADROOM_RAMP_START) return 1;
-  // Linear from (0 remaining → floor) to (RAMP_START remaining → 1).
-  return HEADROOM_FLOOR + (1 - HEADROOM_FLOOR) * (remaining / HEADROOM_RAMP_START);
+  return headroomRamp(1 - usedTokens / budgetTokens, opts);
+}
+
+/** The shared ramp both headroom guardrails ride: 1 while `remaining` (a 0..1
+ *  fraction of the quota still available) is comfortable, then linear down to
+ *  `floor` as it reaches zero. Factored out so the monthly-budget guardrail and
+ *  the rate-window one below cannot drift apart — and so a single pair of
+ *  operator-tuned thresholds governs both (#899). */
+function headroomRamp(remainingRaw: number, opts?: HeadroomThresholds): number {
+  const rampStart = clampUnit(opts?.rampStart, HEADROOM_RAMP_START);
+  const floor = clampUnit(opts?.floor, HEADROOM_FLOOR);
+  const remaining = Math.max(0, Math.min(1, remainingRaw));
+  if (remaining >= rampStart) return 1;
+  // Linear from (0 remaining → floor) to (rampStart remaining → 1).
+  return floor + (1 - floor) * (remaining / rampStart);
+}
+
+// ── Guardrail: rate-window headroom (#899) ──────────────────────────────────
+// The monthly-budget guardrail above only has an opinion about models that
+// declare a `monthly_token_budget`. The far more common free-tier shape is a
+// per-day request or token cap (rpd/tpd, plus the per-minute rpm/tpm), and
+// those were purely BINARY: canMakeRequest/canUseTokens reject at 100% and the
+// router happily keeps a model pinned at #1 until the very request that
+// exhausts it, then eats a 429 and falls through. That is exactly the
+// "deprioritize at 82% utilization, prefer the idle peer" behavior the issue
+// asks for.
+//
+// So: same ramp, same tunable thresholds, driven by live window utilization
+// instead of monthly tokens. `usedFraction` is the share of the binding window
+// limit already consumed (0 = idle, 1 = exhausted); null means the model
+// declares no window limits, or has no routable key to measure — in both cases
+// the guardrail has no opinion and returns 1.
+//
+// Recovery is automatic and needs no bookkeeping: the windows are sliding, so a
+// demoted model's utilization falls on its own as the minute or the day rolls
+// past, and the factor climbs straight back to 1.
+export function rateWindowHeadroomFactor(usedFraction: number | null, opts?: HeadroomThresholds): number {
+  if (usedFraction === null || !Number.isFinite(usedFraction)) return 1; // unknown → no opinion
+  return headroomRamp(1 - usedFraction, opts);
+}
+
+// Out-of-range / non-finite operator input falls back to the default rather
+// than silently clamping to a legal-but-unintended value (#899).
+function clampUnit(n: number | undefined, fallback: number): number {
+  if (n === undefined || !Number.isFinite(n) || n < 0 || n > 1) return fallback;
+  return n;
 }
 
 // ── Guardrail: live rate-limit penalty ──────────────────────────────────────

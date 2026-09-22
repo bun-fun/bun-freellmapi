@@ -4,9 +4,11 @@ import http from 'http';
 import https from 'https';
 import {
   applyProxyUrl,
+  applyProxyMode,
   applyProxyEnabled,
   applyProxyBypass,
   getProxyUrl,
+  getProxyMode,
   isProxyEnabled,
   getProxyBypassPlatforms,
   getNoProxyRules,
@@ -14,6 +16,7 @@ import {
   isSocksProxyUrl,
   socksHostnameLookup,
   PROXY_SCHEMES,
+  PROXY_MODES,
   proxyFetch,
   describeAbort,
   withKeyProxy,
@@ -22,6 +25,18 @@ import {
   parseScutilProxy,
   parseRegProxy,
 } from '../../lib/proxy.js';
+
+// #838 reads the OS-wide proxy (scutil/reg/gsettings) as a last-resort
+// fallback when neither the env nor the DB configures one. A developer
+// machine can genuinely have that set (macOS System Settings → Proxies),
+// which fails every "no proxy configured" case below for the same reason
+// clearProxyEnv() exists — the ambient system, not the code under test.
+// '' parses as "no proxy" in every platform branch, so the suite sees a
+// clean machine regardless of the host's system settings.
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  execFileSync: () => '',
+}));
 
 // Every env var the proxy config reads, in both the upper- and lower-case
 // spellings the convention allows. Cleared around each test so a developer
@@ -32,6 +47,7 @@ import {
 // reason.
 const PROXY_ENV_VARS = [
   'PROXY_URL',
+  'PROXY_MODE',
   'ALL_PROXY',
   'HTTPS_PROXY',
   'HTTP_PROXY',
@@ -54,6 +70,7 @@ beforeEach(() => {
   applyProxyEnabled(true);
   applyProxyBypass('');
   applyProxyUrl(''); // clears the URL and the dispatcher cache
+  applyProxyMode('forward');
 });
 
 afterEach(() => {
@@ -73,6 +90,25 @@ describe('proxy config accessors', () => {
   it('falls back to the DB value when no env var is set', () => {
     applyProxyUrl('http://db-proxy:3128');
     expect(getProxyUrl()).toBe('http://db-proxy:3128');
+  });
+
+  it('defaults to forward and accepts an explicit fetch-relay mode', () => {
+    expect(PROXY_MODES).toEqual(['forward', 'fetch-relay']);
+    expect(getProxyMode()).toBe('forward');
+    applyProxyUrl('https://relay.example.test/secret');
+    applyProxyMode('fetch-relay');
+    expect(getProxyMode()).toBe('fetch-relay');
+  });
+
+  it('keeps a legacy PROXY_URL in forward mode unless PROXY_MODE is explicit', () => {
+    process.env.PROXY_URL = 'http://legacy-proxy:8080';
+    applyProxyUrl('https://saved-relay.example.test');
+    applyProxyMode('fetch-relay');
+    expect(getProxyMode()).toBe('forward');
+
+    process.env.PROXY_MODE = 'fetch-relay';
+    applyProxyMode('forward');
+    expect(getProxyMode()).toBe('fetch-relay');
   });
 
   it('parses the comma-separated bypass list', () => {
@@ -375,6 +411,15 @@ describe('proxy source logging (#353)', () => {
     await proxyFetch('https://api.example.com/v1', undefined, 'groq');
     const logged = err.mock.calls.flat().join(' ');
     expect(logged).not.toContain('hunter2');
+  });
+
+  it('never logs a Fetch Relay secret path or query string', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    applyProxyUrl('https://relay.example.test/super-secret-path?token=also-secret');
+    const logged = log.mock.calls.flat().join(' ');
+    expect(logged).toContain('https://relay.example.test/[redacted]');
+    expect(logged).not.toContain('super-secret-path');
+    expect(logged).not.toContain('also-secret');
   });
 });
 
