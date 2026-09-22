@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import Database from 'better-sqlite3';
+import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runMigrations } from '../../../db/migrate/runner.js';
 
@@ -237,7 +237,7 @@ function writeMigration(migrationsDir: string, filename: string, source: string)
   fs.writeFileSync(path.join(migrationsDir, filename), source.trimStart());
 }
 
-function hasTable(db: Database.Database, tableName: string): boolean {
+function hasTable(db: Database, tableName: string): boolean {
   const row = db.prepare(`
     SELECT name
       FROM sqlite_master
@@ -248,7 +248,7 @@ function hasTable(db: Database.Database, tableName: string): boolean {
   return Boolean(row);
 }
 
-function hasColumn(db: Database.Database, tableName: string, columnName: string): boolean {
+function hasColumn(db: Database, tableName: string, columnName: string): boolean {
   const columns = db.prepare(`PRAGMA table_info(${quoteIdentifier(tableName)})`).all() as { name: string }[];
   return columns.some(column => column.name === columnName);
 }
