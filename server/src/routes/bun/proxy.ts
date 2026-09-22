@@ -1,12 +1,12 @@
-import type { ChatMessage } from '@freellmapi/shared/types.js';
+import type { ChatMessage, ChatCompletionChunk } from '@freellmapi/shared/types.js';
 import {
   routeRequest, recordRateLimitHit, recordSuccess,
   type RouteResult
 } from '../../services/router.js';
 import { recordRequest, recordTokens, setCooldown } from '../../services/ratelimit.js';
 import { getDb, getUnifiedApiKey } from '../../db/index.js';
-import { truncateMessagesForGithub } from '../../lib/content.js';
-import { isUpstreamClassificationOutput } from '../../lib/error-classify.js';
+import { contentToString, truncateMessagesForGithub } from '../../lib/content.js';
+import { isUpstreamClassificationOutput, isRetryableError } from '../../lib/error-classify.js';
 import { z } from 'zod';
 
 // Sticky sessions
@@ -116,16 +116,6 @@ const chatCompletionSchema = z.object({
 });
 
 const MAX_RETRIES = 20;
-
-function isRetryableError(err: any): boolean {
-  const msg = (err.message ?? '').toLowerCase();
-  return msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests')
-    || msg.includes('quota') || msg.includes('resource_exhausted')
-    || msg.includes('aborted') || msg.includes('timeout') || msg.includes('etimedout')
-    || msg.includes('econnrefused') || msg.includes('econnreset')
-    || msg.includes('503') || msg.includes('unavailable')
-    || msg.includes('500') || msg.includes('internal server error');
-}
 
 function logRequest(
   platform: string, modelId: string, status: string,
@@ -282,20 +272,61 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
 
       try {
         if (stream) {
-          // Streaming
+          // Streaming. Prime the generator INSIDE the retry loop: the initial
+          // next() performs the upstream fetch and first-frame parse. If it
+          // throws (429 quota, 404 retired model, ...), no byte has reached the
+          // client yet, so set the per-key cooldown/skip and let the loop fail
+          // over to the next route — exactly like the non-streaming path.
+          // Previously the stream was only consumed inside ReadableStream.pull()
+          // AFTER the 200 SSE response was committed, so an upstream 404/429
+          // just aborted the connection with no fallback and surfaced as an
+          // unhandled proxy error.
           const includeUsage = stream_options?.include_usage === true;
           const gen = route.provider.streamChatCompletion(
             route.apiKey, dispatchMessages, route.modelId,
             { temperature, max_tokens, top_p, tools, tool_choice, parallel_tool_calls, stream_options },
           );
 
+          let first: IteratorResult<ChatCompletionChunk, undefined> | null = null;
+          try {
+            first = await gen.next();
+          } catch (err: any) {
+            const latency = Date.now() - start;
+            logRequest(route.platform, route.modelId, 'error', estimatedInputTokens, 0, latency, err.message);
+            if (isRetryableError(err)) {
+              const skipId = `${route.platform}:${route.modelId}:${route.keyId}`;
+              skipKeys.add(skipId);
+              setCooldown(route.platform, route.modelId, route.keyId, 120000);
+              recordRateLimitHit(route.modelDbId);
+              lastError = err;
+              console.log(`[Proxy] ${err.message.slice(0, 60)} from ${route.displayName}, falling back (attempt ${attempt + 1}/${MAX_RETRIES})`);
+              continue;
+            }
+            return new Response(JSON.stringify({
+              error: {
+                message: `Provider error (${route.displayName}): ${err.message}`,
+                type: 'provider_error',
+              }
+            }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+          }
+
           let totalOutputTokens = 0;
           let usageChunk: any = null;
           let lastMeta: any = {};
-          const stream = new ReadableStream({
+          let firstConsumed = false;
+          const nextChunk = async (): Promise<{ value: ChatCompletionChunk; done: boolean }> => {
+            if (!firstConsumed) {
+              firstConsumed = true;
+              return { value: first!.value as ChatCompletionChunk, done: Boolean(first!.done) };
+            }
+            const r = await gen.next();
+            return { value: r.value as ChatCompletionChunk, done: Boolean(r.done) };
+          };
+
+          const sse = new ReadableStream({
             async pull(controller) {
               try {
-                const { value, done } = await gen.next();
+                const { value, done } = await nextChunk();
                 if (done) {
                   // #686: some OpenAI-compatible upstreams never echo a final
                   // usage frame even when stream_options.include_usage is
@@ -350,7 +381,7 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
             },
           });
 
-          return new Response(stream, {
+          return new Response(sse, {
             headers: {
               'Content-Type': 'text/event-stream',
               'Cache-Control': 'no-cache',

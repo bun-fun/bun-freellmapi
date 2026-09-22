@@ -13,7 +13,7 @@ import { repairToolArguments, toolSchemaMap } from '../../lib/tool-args.js';
 import { routedViaValue } from '../../lib/header-value.js';
 import { logRequest } from '../../lib/request-log.js';
 import { sanitizeProviderErrorMessage } from '../../lib/error-redaction.js';
-import { isUpstreamClassificationOutput } from '../../lib/error-classify.js';
+import { isRetryableError, isUpstreamClassificationOutput } from '../../lib/error-classify.js';
 import {
   geminiContentsToMessages, geminiToolsToChatTools, geminiToolChoice,
   geminiResponseFormat, geminiFinishReason, geminiPartsFromResult,
@@ -117,16 +117,6 @@ const generateSchema = z.object({
   toolConfig: z.object({}).passthrough().optional(),
   generationConfig: z.object({}).passthrough().optional(),
 }).passthrough();
-
-function isRetryableError(err: any): boolean {
-  const msg = (err.message ?? '').toLowerCase();
-  return msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests')
-    || msg.includes('quota') || msg.includes('resource_exhausted')
-    || msg.includes('aborted') || msg.includes('timeout') || msg.includes('etimedout')
-    || msg.includes('econnrefused') || msg.includes('econnreset')
-    || msg.includes('503') || msg.includes('unavailable')
-    || msg.includes('500') || msg.includes('internal server error');
-}
 
 // POST /v1beta/models/{model}:generateContent
 // POST /v1beta/models/{model}:streamGenerateContent
