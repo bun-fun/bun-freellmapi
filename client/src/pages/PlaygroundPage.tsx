@@ -618,34 +618,38 @@ export default function PlaygroundPage() {
     }
     flush(true)
 
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buf += dec.decode(value, { stream: true })
-      const lines = buf.split('\n')
-      buf = lines.pop() ?? ''
-      for (const line of lines) {
-        const tl = line.trim()
-        if (!tl.startsWith('data:')) continue
-        const d = tl.slice(5).trim()
-        if (d === '[DONE]') continue
-        let obj: any
-        try { obj = JSON.parse(d) } catch { continue }
-        if (obj._fusion) {
-          if (obj._fusion.event === 'panel') {
-            panel.push({ platform: obj._fusion.platform, model: obj._fusion.model, status: obj._fusion.status, content: obj._fusion.content, error: obj._fusion.error })
-          } else if (obj._fusion.event === 'judge') {
-            judge = { platform: obj._fusion.platform, model: obj._fusion.model }
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        const lines = buf.split('\n')
+        buf = lines.pop() ?? ''
+        for (const line of lines) {
+          const tl = line.trim()
+          if (!tl.startsWith('data:')) continue
+          const d = tl.slice(5).trim()
+          if (d === '[DONE]') continue
+          let obj: any
+          try { obj = JSON.parse(d) } catch { continue }
+          if (obj._fusion) {
+            if (obj._fusion.event === 'panel') {
+              panel.push({ platform: obj._fusion.platform, model: obj._fusion.model, status: obj._fusion.status, content: obj._fusion.content, error: obj._fusion.error })
+            } else if (obj._fusion.event === 'judge') {
+              judge = { platform: obj._fusion.platform, model: obj._fusion.model }
+            }
+            flush(true)
+          } else if (obj.error) {
+            finalContent = `${t('playground.errorPrefix')} ${obj.error.message}`
+            flush(true)
+          } else if (obj.choices) {
+            const delta = obj.choices[0]?.delta?.content
+            if (delta) { finalContent += delta; flush(true) }
           }
-          flush(true)
-        } else if (obj.error) {
-          finalContent = `${t('playground.errorPrefix')} ${obj.error.message}`
-          flush(true)
-        } else if (obj.choices) {
-          const delta = obj.choices[0]?.delta?.content
-          if (delta) { finalContent += delta; flush(true) }
         }
       }
+    } catch {
+      // Network drop mid-stream — keep whatever content arrived.
     }
     // The exchange is complete: one save, here, never per delta.
     await persistConversation(flush(false))
@@ -695,11 +699,22 @@ export default function PlaygroundPage() {
       return next
     }
 
-    await readChatStream(stream, {
-      onDelta: text => { content += text; flush(true) },
-      onReasoning: text => { reasoning += text; flush(true) },
-      onError: message => { failure = message; flush(true) },
-    })
+    try {
+      await readChatStream(stream, {
+        onDelta: text => { content += text; flush(true) },
+        onReasoning: text => { reasoning += text; flush(true) },
+        onError: message => { failure = message; flush(true) },
+      })
+    } catch (err: any) {
+      // Network drop mid-stream (ERR_INCOMPLETE_CHUNKED_ENCODING, abort, etc.)
+      // — keep whatever content already arrived instead of losing it all.
+      if (content || reasoning) {
+        flush(true)
+      } else {
+        failure = err?.message ?? 'Network error'
+        flush(true)
+      }
+    }
     // The exchange is complete: one save, here, never per delta.
     await persistConversation(flush(false))
   }

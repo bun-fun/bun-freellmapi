@@ -154,10 +154,7 @@ export async function fallbackRoute(req: Request, url: URL): Promise<Response> {
       ORDER BY m.intelligence_rank ASC
     `).all(firstOfMonth) as any[];
 
-    const totalBudget = usage.reduce((sum, m) => {
-      const budget = parseFloat((m.monthly_token_budget || '0').replace(/[^0-9.]/g, '')) || 0;
-      return sum + budget * 1_000_000;
-    }, 0);
+    const totalBudget = usage.reduce((sum, m) => sum + parseBudget(m.monthly_token_budget), 0);
 
     const totalUsed = usage.reduce((sum, m) => sum + (m.used ?? 0), 0);
 
@@ -167,7 +164,7 @@ export async function fallbackRoute(req: Request, url: URL): Promise<Response> {
       models: usage.map(m => ({
         displayName: m.display_name,
         platform: m.platform,
-        budget: (parseFloat((m.monthly_token_budget || '0').replace(/[^0-9.]/g, '')) || 0) * 1_000_000,
+        budget: parseBudget(m.monthly_token_budget),
       })),
     });
   }
