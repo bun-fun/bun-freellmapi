@@ -454,6 +454,29 @@ function ensureSchemaCompat(db: DatabaseType) {
 
   // Migration: attempt_error_summary
   ensureCol(db, 'request_attempts', 'error_summary', 'TEXT');
+
+  // Migration: key_model_scope (#657) — per-key model scopes. The baseline
+  // table predates this column; NULL scope is today's unscoped behaviour.
+  ensureCol(db, 'api_keys', 'model_scope_json', 'TEXT');
+
+  // Migration: profile_auto_include — new models join a profile automatically
+  // unless the operator opts out. Default 1 keeps the seeded Default chain's
+  // pre-existing behaviour.
+  ensureCol(db, 'profiles', 'auto_include_new_models', 'INTEGER NOT NULL DEFAULT 1');
+
+  // Migration: attempt_key_label — operator-facing key identifier on the
+  // failover ladder (#869).
+  ensureCol(db, 'request_attempts', 'key_label', 'TEXT');
+
+  // Migration: request_caller — which surface produced a request ('http' for
+  // the inference routes; /mcp and the dashboard write nothing).
+  ensureCol(db, 'requests', 'caller', 'TEXT');
+
+  // Migration: key_monthly_budget (#1158) — optional per-key request/token caps
+  // counted against the current UTC month. 0 = no cap, so existing installs
+  // are untouched.
+  ensureCol(db, 'api_keys', 'monthly_request_cap', 'INTEGER NOT NULL DEFAULT 0');
+  ensureCol(db, 'api_keys', 'monthly_token_cap', 'INTEGER NOT NULL DEFAULT 0');
 }
 
 function ensureMigrationTables(db: DatabaseType) {
@@ -505,6 +528,34 @@ function ensureMigrationTables(db: DatabaseType) {
     );
     CREATE INDEX IF NOT EXISTS idx_request_attempts_request_id
       ON request_attempts(request_id, ordinal);
+  `);
+
+  // key_monthly_usage migration (#1158): a durable per-key monthly ledger that
+  // survives analytics pruning. The trigger keeps the total in lockstep with
+  // requests rows as they are inserted; IF NOT EXISTS makes both re-runs safe.
+  // The migration's one-off backfill is deliberately not mirrored here — it
+  // was already applied, and re-running it on every boot would double-count
+  // historical requests into a populated ledger.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS key_monthly_usage (
+      key_id INTEGER NOT NULL,
+      month TEXT NOT NULL,
+      requests INTEGER NOT NULL DEFAULT 0,
+      tokens INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (key_id, month)
+    );
+    CREATE TRIGGER IF NOT EXISTS requests_key_monthly_usage
+    AFTER INSERT ON requests
+    WHEN NEW.key_id IS NOT NULL AND NEW.status = 'success'
+      AND strftime('%Y-%m', NEW.created_at) IS NOT NULL
+    BEGIN
+      INSERT INTO key_monthly_usage (key_id, month, requests, tokens)
+      VALUES (NEW.key_id, strftime('%Y-%m', NEW.created_at), 1,
+              MAX(0, NEW.input_tokens) + MAX(0, NEW.output_tokens))
+      ON CONFLICT(key_id, month) DO UPDATE SET
+        requests = requests + 1,
+        tokens = tokens + excluded.tokens;
+    END;
   `);
 }
 

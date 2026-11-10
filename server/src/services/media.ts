@@ -13,6 +13,7 @@ import { reserveProviderCredential } from './provider-credential.js';
 import { proxyFetch } from '../lib/proxy.js';
 import { assessProviderUrl } from '../lib/url-guard.js';
 import { isOnCooldown, setCooldown } from './ratelimit.js';
+import { parseRetryAfterMs } from '../providers/base.js';
 import { SPEECHIFY_BASE_URL, SPEECHIFY_VERSION } from '../providers/speechify.js';
 
 /** Platforms with a media adapter below. catalog-sync gates media rows on this
@@ -56,10 +57,13 @@ export class MediaError extends Error {
   status: number;
   /** Optional machine-readable error code surfaced in the OpenAI-shaped body. */
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /** Seconds from now until the upstream rate-limit resets (e.g., Retry-After). */
+  retryAfterMs?: number | null;
+  constructor(message: string, status: number, code?: string, retryAfterMs?: number | null) {
     super(message);
     this.status = status;
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -237,7 +241,12 @@ async function mediaFetch(
   );
   if (!r.ok) {
     const body = await r.text().catch(() => '');
-    throw new MediaError(`${platform} ${r.status}: ${body.slice(0, 200)}`, r.status);
+    throw new MediaError(
+      `${platform} ${r.status}: ${body.slice(0, 200)}`,
+      r.status,
+      undefined,
+      parseRetryAfterMs(r.headers.get('retry-after')),
+    );
   }
   return r;
 }
@@ -784,6 +793,7 @@ function chainError(modality: MediaModality, lastError: MediaError | null): Medi
     `All ${modality} providers failed${lastError ? ` (last: ${lastError.message.slice(0, 160)})` : ' (no usable keys)'}.`,
     status,
     lastError?.code,
+    lastError?.retryAfterMs,
   );
 }
 

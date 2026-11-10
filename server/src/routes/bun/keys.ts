@@ -31,9 +31,13 @@ const PLATFORMS = [
   'openrouter', 'github', 'cohere', 'cloudflare', 'zhipu',
   'ollama', 'kilo', 'pollinations', 'llm7', 'huggingface',
   'opencode', 'ovh', 'agnes', 'reka', 'siliconflow',
-  'routeway', 'bazaarlink', 'ainative', 'aion', 'requesty',
-  'navy', 'nara', 'sealion', 'anyapi', 'orcarouter', 'modelscope',
+  'routeway', 'bazaarlink', 'ainative', 'aion', 'requesty', 'radeon',
+  'navy', 'nara', 'sealion', 'anyapi', 'orcarouter', 'unorouter', 'xkiro', 'modelscope',
   'qianfan', 'volcengine', 'longcat', 'xfyun', 'aihorde',
+  // Dedicated adapter subclasses registered in providers/index.ts. Every one
+  // is addable through the dashboard, so it must be in this enum.
+  'sail', 'aclide', 'electronhub', 'experiential', 'router9', 'septor', 'clod',
+  'speechify', 'blaze', 'lucidity', 'airforce', 'dreamprompting', 'waterfall', 'logfare',
   'custom',
 ] as const;
 
