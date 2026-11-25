@@ -357,10 +357,10 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
   }
 
   const reqData = parsed.data;
-  const requestedModel = reqData.model ?? 'auto';
-  const routedModel = reqData.model?.startsWith('claude/')
+  const isFusionModel = requestedModel === 'fusion';
+  const routedModel = isFusionModel ? 'fusion' : (reqData.model?.startsWith('claude/')
     ? reqData.model.slice('claude/'.length)
-    : reqData.model;
+    : reqData.model);
   const clientMaxTokens = reqData.max_tokens != null && reqData.max_tokens > 0 ? reqData.max_tokens : undefined;
   const { temperature, top_p, stream } = reqData;
 
@@ -384,10 +384,8 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
   const estimatedTotal = estimatedInputTokens + imageCount * IMAGE_TOKEN_ESTIMATE + routingReserveTokens(max_tokens);
 
   // Resolve the model through the operator's Claude-family map
-  const resolved = resolveAnthropicModel(routedModel);
+  const resolved = isFusionModel ? { preferredModelDbId: undefined, modelId: 'fusion', pinned: false } : resolveAnthropicModel(routedModel);
   let preferredModel = resolved.preferredModelDbId;
-
-  // Same-model cross-provider failover (#932). A pin resolves to ONE catalog
   // row, and until now that row was the only thing the request preferred: when
   // its provider failed, the loop walked the rest of the catalog and answered
   // with a completely different model. The OpenAI, Responses and inbound-chat
@@ -416,8 +414,18 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
   }
   if (preferredModel == null) preferredModel = undefined;
 
-  // ── Shared fallback loop hooks ──────────────────────────────────────────
-  const state = newFallbackState();
+  // Handle fusion model
+  let fusionResult: FusionResult | null = null;
+  if (isFusionModel) {
+    const config = reqData.fusion || {};
+    fusionResult = await runFusion({
+      messages,
+      config,
+      options: completionOpts,
+      estimatedTokens,
+    });
+    preferredModel = undefined;
+  }
   let finalResponse: Response | null = null;
   const finalResponseRef = { value: null as Response | null };
   const attemptLog: AttemptRecord[] = [];
@@ -516,9 +524,12 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
 
   await runFallbackLoop(hooks);
 
+  if (fusionResult) {
+    const anthropicResponse = convertFusionToAnthropic(fusionResult);
+    return new Response(JSON.stringify(anthropicResponse), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
   const resp = finalResponseRef.value ?? finalResponse;
   return resp ?? new Response('Internal error', { status: 500 });
-}
 
 /** Map the shared exhaustion kind onto an Anthropic-shaped error type. */
 function anthropicExhaustionType(kind: string): string {
@@ -821,4 +832,19 @@ export async function anthropicCountTokensRoute(req: Request, _url: URL): Promis
   return new Response(JSON.stringify({
     input_tokens: estimateTokens(messages),
   }), { headers: { 'Content-Type': 'application/json' } });
+}
+function convertFusionToAnthropic(fusionResult: FusionResult): AnthropicResponse {
+  const { response, routedVia } = fusionResult;
+  const { choices, usage } = response;
+  const message = choices[0].message;
+  const content = toAnthropicContent(message);
+  const stopReason = mapStopReason(choices[0].finish_reason, message.tool_calls?.length > 0);
+  return {
+    type: 'message',
+    role: 'assistant',
+    content,
+    stop_reason: stopReason,
+    usage,
+    x_fusion: { routedVia },
+  };
 }
