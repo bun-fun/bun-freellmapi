@@ -213,6 +213,10 @@ export class OpenAICompatProvider extends BaseProvider {
         tool_choice: options?.tool_choice,
         parallel_tool_calls: this.resolveParallelToolCalls(options),
         ...extendedBodyParams(this.platform, options),
+        // #1811: some OpenAI-compatible endpoints (notably custom relays)
+        // default to streaming when `stream` is omitted, answering a
+        // non-streaming call with text/event-stream. Ask for one JSON document.
+        stream: false,
       }),
       // 'request' bounds: the deadline covers the body read too, so a 200
       // whose body hangs aborts instead of stalling res.json() forever.

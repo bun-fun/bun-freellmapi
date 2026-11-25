@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  isProviderLevelError,
   isRetryableError,
   isTransportError,
   newClientAbortError,
@@ -143,5 +144,32 @@ describe('transport errors carried in err.cause', () => {
     it('a generic wrapper with no transport evidence stays non-retryable', () => {
       expect(isTransportError(wrapped(3, new Error('model refused the prompt')))).toBe(false);
     });
+  });
+});
+
+/**
+ * #1781: Google sheds load per model ("This model is currently experiencing
+ * high demand"), and sibling Gemini models on the same key still serve. A 5xx
+ * that blames one busy model must stay scoped to that model, not condemn the
+ * whole platform.
+ */
+describe('model-scoped 5xx vs provider-level 5xx', () => {
+  const withStatus = (message: string, status: number) => Object.assign(new Error(message), { status });
+
+  it('keeps a 5xx that blames one busy model scoped to that model', () => {
+    expect(isProviderLevelError(withStatus(
+      'Google API error 503: This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.',
+      503,
+    ))).toBe(false);
+    expect(isProviderLevelError(withStatus('API error 503: The model is overloaded. Please try again later.', 503))).toBe(false);
+  });
+
+  it('keeps generic overload wording provider-level', () => {
+    expect(isProviderLevelError(withStatus('API error 503: Service temporarily overloaded', 503))).toBe(true);
+  });
+
+  it('does not let the model-overload rule leak onto a 429', () => {
+    // A 429 is handled by the rate-limit/key-cooldown path, not this classifier.
+    expect(isProviderLevelError(withStatus('This model is currently experiencing high demand.', 429))).toBe(false);
   });
 });

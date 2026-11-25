@@ -28,6 +28,15 @@ import { runEmbeddings, EmbeddingsError } from '../../services/embeddings.js';
 
 const MAX_RETRIES = 20;
 
+// Ollama's num_predict defaults to -1 (no limit) and -2 means "fill the context",
+// so only a positive value is a cap; anything else falls back to this default
+// (the same 8192 the Gemini surface uses) rather than the shared 1024-token one.
+const OLLAMA_DEFAULT_MAX_TOKENS = 8192;
+
+function ollamaMaxTokens(numPredict: unknown): number | undefined {
+  return typeof numPredict === 'number' && numPredict > 0 ? numPredict : undefined;
+}
+
 export type OllamaEmulationMode = 'off' | 'open-loopback' | 'key-required';
 
 export function getOllamaEmulationMode(): OllamaEmulationMode {
@@ -188,7 +197,10 @@ export async function ollamaChatRoute(req: Request): Promise<Response> {
   const tools = ollamaTools(b.tools);
   const toolSchemas = toolSchemaMap(tools);
   const stream = b.stream !== false;
-  const maxTokens = typeof options?.num_predict === 'number' ? options.num_predict : undefined;
+  // #1934: Ollama's num_predict defaults to -1 (no limit) and -2 means "fill the
+  // context", so only a positive value is a cap. Without one, answer up to the
+  // same 8192 default the Gemini surface uses instead of a cut-short reply.
+  const maxTokens = ollamaMaxTokens(options?.num_predict) ?? OLLAMA_DEFAULT_MAX_TOKENS;
   const temperature = typeof options?.temperature === 'number' ? options.temperature : undefined;
   const topP = typeof options?.top_p === 'number' ? options.top_p : undefined;
   const topK = typeof options?.top_k === 'number' ? options.top_k : undefined;
@@ -299,7 +311,10 @@ export async function ollamaGenerateRoute(req: Request): Promise<Response> {
   if (b.system) messages.push({ role: 'system', content: b.system });
   messages.push({ role: 'user', content: b.suffix ? `${b.prompt}\n\nComplete the text before this suffix:\n${b.suffix}` : b.prompt });
   const stream = b.stream !== false;
-  const maxTokens = typeof options?.num_predict === 'number' ? options.num_predict : undefined;
+  // #1934: Ollama's num_predict defaults to -1 (no limit) and -2 means "fill the
+  // context", so only a positive value is a cap. Without one, answer up to the
+  // same 8192 default the Gemini surface uses instead of a cut-short reply.
+  const maxTokens = ollamaMaxTokens(options?.num_predict) ?? OLLAMA_DEFAULT_MAX_TOKENS;
   const temperature = typeof options?.temperature === 'number' ? options.temperature : undefined;
   const topP = typeof options?.top_p === 'number' ? options.top_p : undefined;
   const topK = typeof options?.top_k === 'number' ? options.top_k : undefined;

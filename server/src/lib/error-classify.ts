@@ -5,6 +5,7 @@
 
 export function isRetryableError(err: any): boolean {
   const msg = (err.message ?? '').toLowerCase();
+  if (err?.status === 400 && (err?.providerRejection === 'upstream' || err?.providerRejection === 'request' || err?.providerRejection === 'model')) return true; // #1897
   // Trust the upstream HTTP status the provider attached to the error first
   // (providerHttpError in providers/base.ts sets err.status on every adapter).
   // This structured check is the robust primary signal; the message-substring
@@ -21,22 +22,26 @@ export function isRetryableError(err: any): boolean {
   // rejection: fail over to another provider, but if the whole chain rejects it
   // exhaustedRetryError renders a client-facing 400 via isProviderBadRequestError.
   const status = typeof err?.status === 'number' ? err.status : 0;
-  if (status === 408 || status === 409 || status === 410 || status === 422 || status === 429 || status >= 500) return true;
-  return msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests')
+  // #1896: 404/410/413 join the structured list, and bare code substrings in the
+  // message only count when there is NO status to trust (a "404" inside a token
+  // count or an instance path is not a status).
+  if (status === 404 || status === 408 || status === 409 || status === 410 || status === 413 || status === 422 || status === 429 || status >= 500) return true;
+  const codeInMessage = status === 0 && /\b(?:404|410|413|429|500|503)\b/.test(msg);
+  return codeInMessage || msg.includes('rate limit') || msg.includes('too many requests')
     || msg.includes('quota') || msg.includes('resource_exhausted')
     || msg.includes('aborted') || msg.includes('timeout') || msg.includes('etimedout')
     || msg.includes('econnrefused') || msg.includes('econnreset')
     || msg.includes('fetch failed')    // undici transport error (proxy down, DNS, TLS, etc.)
-    || msg.includes('503') || msg.includes('unavailable')
+    || msg.includes('unavailable')
     // Provider marks the hosted deployment itself as sick (NVIDIA NIM's
     // "DEGRADED function cannot be invoked" arrives as a 400, #522). The
     // 'api error 400' rule below already catches the NIM shape; this keeps
     // degraded conditions retryable even when a provider words it differently.
     || msg.includes('degraded')
-    || msg.includes('500') || msg.includes('internal server error')
+    || msg.includes('internal server error')
     // 413: this model's payload limit is too small for the request, but another
     // provider in the fallback chain may have a larger limit. Same reasoning as 503.
-    || msg.includes('413') || msg.includes('payload too large') || msg.includes('request body too large')
+    || msg.includes('payload too large') || msg.includes('request body too large')
     || msg.includes('request entity too large') || msg.includes('content too large')
     // Context/prompt-too-large in all its provider wordings (Anthropic "prompt
     // is too long", Google "input token count ... exceeds", OpenAI "maximum
@@ -47,13 +52,13 @@ export function isRetryableError(err: any): boolean {
     // 404: model deprecated/removed upstream (e.g. OpenRouter's "no endpoints found"
     // for a model that's been pulled). Rotate to the next model in the chain —
     // setCooldown + the health checker will avoid this model on subsequent requests.
-    || msg.includes('404') || msg.includes('not found') || msg.includes('no endpoints found')
+    || msg.includes('not found') || msg.includes('no endpoints found')
     // 410: the model/endpoint was permanently removed upstream (e.g. Ollama Cloud
     // "API error 410: Gone", #339). Like a 404 it won't return on this provider, so
     // rotate to the next route; isModelNotFoundError benches the whole model. The
     // structured status check above already catches the 410 when the provider
     // attaches err.status — this is the text fallback for errors that don't.
-    || msg.includes('410') || msg.includes('gone')
+    || msg.includes('gone')
     // 403: the key is valid (it passed validateKey, and the health checker
     // disables truly-forbidden keys) but this specific model is off-limits to
     // the key's tier — e.g. gpt-4o on GitHub Models' free tier, subscription-only
@@ -369,6 +374,18 @@ export function isProviderDegradedError(err: any): boolean {
   return msg.includes('degraded');
 }
 
+// #1781: a provider saying THIS MODEL is overloaded ("this model is currently
+// experiencing high demand") is a fact about the model, not the provider or the
+// key — a sibling key hits the same overloaded deployment, so the fallback loop
+// skips straight to a different model instead of burning a hop per key.
+// Status-gated to 5xx so a healthy 200-shaped message can never trip it.
+const MODEL_SCOPED_OVERLOAD = /\b(?:this|the) model is (?:currently )?(?:experiencing high demand|overloaded)\b/;
+
+export function isModelScopedOverloadError(err: any): boolean {
+  return typeof err?.status === 'number' && err.status >= 500
+    && MODEL_SCOPED_OVERLOAD.test((err?.message ?? '').toLowerCase());
+}
+
 // #788: provider-level failures — 5xx, timeouts, transport/network errors, a
 // degraded deployment — are symptoms of the PROVIDER being sick, not of this
 // particular key. Retrying the same provider with a sibling key would fail
@@ -394,7 +411,11 @@ export function isProviderLevelError(err: any): boolean {
   // the text is not.
   if (err?.skipModelForRequest === true) return false;
   const status = typeof err?.status === 'number' ? err.status : 0;
-  if (status >= 500) return true;
+  // #1781: a 5xx that blames one busy model ("This model is currently
+  // experiencing high demand") is load shedding, not platform health — sibling
+  // models on the same key still serve, so `auto` must be able to fail over
+  // within the platform instead of condemning all of it.
+  if (status >= 500) return !isModelScopedOverloadError(err);
   // A DEGRADED hosted deployment (NVIDIA NIM, #522) is provider health wearing
   // a 400 — same source of truth as everywhere else, not a second substring.
   if (isProviderDegradedError(err)) return true;
@@ -418,7 +439,24 @@ export function isProviderLevelError(err: any): boolean {
 // injecting a filter verdict in place of the model's reply belong here.
 const CLASSIFICATION_RELAY_PLATFORMS = new Set(['kilo']);
 
+// #1959: in-band relay quota notices — HTTP 200 whose entire "completion" is a
+// quota/abuse-prevention message instead of a model reply, with 0 output tokens
+// (aihubmix `*-free`: "Sorry, to prevent abuse of free resources, accounts that
+// have not been recharged can only try 10 times..."). Treated like an empty
+// completion so the fallback loop fails over. Kept narrow: anchored to the START
+// of the reply, the relay's own distinctive phrasing, and short replies only —
+// a real answer that merely quotes such a notice is never caught.
+const IN_BAND_QUOTA_NOTICE = /^(?:sorry[\s,.!:;-]*)?(?:to prevent abuse of free resources|accounts that have not been recharged)\b/i;
+const IN_BAND_QUOTA_NOTICE_MAX_LEN = 600;
+
+export function isInBandQuotaNotice(text: unknown): boolean {
+  const t = (typeof text === 'string' ? text : '').trim();
+  if (t.length === 0 || t.length > IN_BAND_QUOTA_NOTICE_MAX_LEN) return false;
+  return IN_BAND_QUOTA_NOTICE.test(t);
+}
+
 export function isUpstreamClassificationOutput(text: unknown, platform?: string): boolean {
+  if (isInBandQuotaNotice(text)) return true;
   if (!platform || !CLASSIFICATION_RELAY_PLATFORMS.has(platform.toLowerCase())) return false;
   const t = (typeof text === 'string' ? text : '').trim().toLowerCase();
   return t === 'safe' || t === 'unsafe';
@@ -431,7 +469,7 @@ export function isProviderBadRequestError(err: any): boolean {
   if (isProviderDegradedError(err)) return false;
   const status = typeof err?.status === 'number' ? err.status : 0;
   const msg = (err?.message ?? '').toLowerCase();
-  if (status === 400) return msg.includes('api error 400');
+  if (status === 400) return err?.providerRejection === 'upstream' || err?.providerRejection === 'request' || msg.includes('api error 400');
   if (status === 422) return msg.includes('api error 422') || msg.includes('unprocessable entity');
   if (status !== 0) return false;
   return msg.includes('api error 400') || msg.includes('api error 422') || msg.includes('unprocessable entity');
@@ -489,7 +527,11 @@ export function isPaymentRequiredError(err: any): boolean {
   const msg = (err.message ?? '').toLowerCase();
   return msg.includes('402') || msg.includes('payment required')
     || msg.includes('insufficient_quota') || msg.includes('insufficient credit')
-    || msg.includes('insufficient balance');
+    || msg.includes('insufficient balance')
+    // #1942: Zhipu code 1113 arrives as a 429 ("余额不足或无可用资源包,请充值。"),
+    // and new-api relays (Agnes) as a 403; the status alone reads as a rate
+    // limit or a model gate, so the 90s bench retried an empty wallet all day.
+    || msg.includes('insufficient user quota') || msg.includes('余额不足');
 }
 
 // "model 'x' does not exist" / "model \"x\" does not exist" / "model x does not
@@ -510,8 +552,9 @@ export function isModelNotFoundError(err: any): boolean {
   // added for #339 (Ollama Cloud "Gone"); prefer the structured status when present.
   if (err?.status === 404 || err?.status === 410) return true;
   const msg = (err?.message ?? '').toLowerCase();
-  return msg.includes('404') || msg.includes('not found') || msg.includes('no endpoints found')
-    || msg.includes('410') || msg.includes('gone')
+  // #1896: bare "404"/"410" only when there is no status to trust.
+  return ((typeof err?.status !== 'number' || err.status === 0) && /\b(?:404|410)\b/.test(msg))
+    || msg.includes('not found') || msg.includes('no endpoints found') || msg.includes('gone')
     // Some aggregators report a removed/stale model with a 400 (not a 404) whose
     // body reads "No model found: <id>", "model not found", "unknown model" or
     // "model does not exist" (#: Routeway 400 "No model found: llama-3.3-70b-instruct:free").
@@ -533,7 +576,8 @@ export function isModelNotFoundError(err: any): boolean {
     // "not supported for chat completions" is MODEL-level too: the id is real
     // but this platform cannot serve it on the endpoint we use, and a sibling
     // key would be told the same. Route it out for the request like a 404.
-    || msg.includes('not supported for chat completions');
+    || msg.includes('not supported for chat completions')
+    || (err?.status === 400 && err?.providerRejection === 'model');
 }
 
 

@@ -3,6 +3,7 @@
 import { getDb, getSetting, setSetting } from '../db/index.js';
 import { isLoopbackOrPrivateUrl } from '../lib/url-guard.js';
 import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
+import { providerTimeoutMs } from '../lib/provider-timeout.js';
 
 interface Window {
   timestamps: number[];
@@ -39,6 +40,34 @@ function msSinceUtcMidnight(now: number): number {
   return now - new Date(now).setUTCHours(0, 0, 0, 0);
 }
 
+const pacificDate = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Los_Angeles', year: 'numeric', month: 'numeric', day: 'numeric',
+});
+const pacificHour = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Los_Angeles', hour: 'numeric', hourCycle: 'h23',
+});
+
+/** #2017: midnight Pacific on the Pacific date of `now`, plus `dayOffset` days,
+ *  as epoch ms. Gemini daily quotas reset then, DST included (23/25-hour days).
+ *  https://ai.google.dev/gemini-api/docs/rate-limits */
+export function pacificMidnight(now: number, dayOffset = 0): number {
+  const parts = pacificDate.formatToParts(now);
+  const part = (name: string) => Number(parts.find(p => p.type === name)!.value);
+  // 08:00 UTC on that Pacific date is either midnight (PST) or 01:00 (PDT).
+  // Read the offset on that date, not now.
+  const candidate = Date.UTC(part('year'), part('month') - 1, part('day') + dayOffset, 8);
+  return candidate - Number(pacificHour.format(candidate)) * 3_600_000;
+}
+
+/** Width of the per-model daily (rpd/tpd) window. Google resets at midnight
+ *  Pacific, so its window starts there: a sliding 24h kept a model whose 20
+ *  requests were spent at 23:00 PT skipped until about 23:00 the next day,
+ *  with a fresh allowance waiting since midnight. Other providers keep the
+ *  sliding day: their per-model limits are not documented as wall-clock. */
+function dailyWindowMs(platform: string, now: number): number {
+  return platform === 'google' ? now - pacificMidnight(now) : DAY;
+}
+
 function withDb<T>(fn: (db: RateLimitDb) => T): T | undefined {
   try {
     return fn(getDb());
@@ -70,15 +99,34 @@ const leases = new Map<number, Lease>();
 let nextLeaseId = 1;
 
 // A lease should always be released explicitly by the fallback loop's finally
-// block. This bound is the backstop for a path that somehow doesn't: without it
-// a single leaked lease would count against a key's concurrency budget forever.
-// Comfortably longer than the per-attempt provider timeout.
-const LEASE_MAX_AGE_MS = 2 * MINUTE;
+// block. Pruning is the backstop for a path that somehow doesn't: without it a
+// single leaked lease would count against a key's concurrency budget forever.
+//
+// #1918: the bound has to outlive the request it stands for, not the other way
+// round. A flat two minutes did not: the slow platforms use a 120-second chat
+// timeout and a streaming call keeps running after the response headers
+// arrive, so a live lease was pruned mid-request, a second request saw neither
+// the in-flight lease nor the recorded usage, and both could pass RPM, TPM, the
+// daily cap and the concurrency cap. So the age comes from the platform's own
+// timeout, with a floor and a margin, and a platform configured with no timeout
+// at all (PROVIDER_TIMEOUT_<PLATFORM>=0) is never aged out. The floor is 30
+// minutes because the timeout read here is the env override or a 120s default,
+// not a provider's built-in value: AMD Radeon is built with a 600s timeout for
+// long reasoning calls, and a stream runs on past that first-byte deadline.
+const LEASE_BACKSTOP_FLOOR_MS = 30 * MINUTE;
+const LEASE_BACKSTOP_MARGIN_MS = 2 * MINUTE;
+const DEFAULT_PROVIDER_TIMEOUT_MS = 120 * 1000;
+
+function leaseMaxAgeMs(platform: string): number {
+  const timeout = providerTimeoutMs(platform, DEFAULT_PROVIDER_TIMEOUT_MS);
+  if (timeout === 0) return Number.POSITIVE_INFINITY;
+  return Math.max(LEASE_BACKSTOP_FLOOR_MS, timeout * 2 + LEASE_BACKSTOP_MARGIN_MS);
+}
 
 function pruneLeases(now: number): void {
   if (leases.size === 0) return;
   for (const [id, lease] of leases) {
-    if (now - lease.createdAt > LEASE_MAX_AGE_MS) leases.delete(id);
+    if (now - lease.createdAt > leaseMaxAgeMs(lease.platform)) leases.delete(id);
   }
 }
 
@@ -325,7 +373,7 @@ export function canMakeRequest(
   }
 
   if (limits.rpd !== null) {
-    if (requestCount(platform, modelId, keyId, DAY, now) + inFlight >= limits.rpd) return false;
+    if (requestCount(platform, modelId, keyId, dailyWindowMs(platform, now), now) + inFlight >= limits.rpd) return false;
   }
 
   return true;
@@ -348,7 +396,7 @@ export function canUseTokens(
   }
 
   if (limits.tpd !== null) {
-    const used = tokenCount(platform, modelId, keyId, DAY, now);
+    const used = tokenCount(platform, modelId, keyId, dailyWindowMs(platform, now), now);
     if (used + inFlight + estimatedTokens > limits.tpd) return false;
   }
 
@@ -1120,9 +1168,9 @@ export function getCooldownDecisionForLimit(
   const quotaSignal = opts?.quotaSignal ?? true;
   const now = Date.now();
   const rpdExhausted =
-    limits.rpd !== null && requestCount(platform, modelId, keyId, DAY, now) >= limits.rpd;
+    limits.rpd !== null && requestCount(platform, modelId, keyId, dailyWindowMs(platform, now), now) >= limits.rpd;
   const tpdExhausted =
-    limits.tpd !== null && tokenCount(platform, modelId, keyId, DAY, now) >= limits.tpd;
+    limits.tpd !== null && tokenCount(platform, modelId, keyId, dailyWindowMs(platform, now), now) >= limits.tpd;
   // No daily quota published → use repeated-429 heuristic: 2+ 429s in the
   // last hour is treated as effectively daily-exhausted. This unsticks
   // providers that publish no daily cap (ollama, cloudflare, etc.) from the
@@ -1182,16 +1230,29 @@ function persistCooldown(
   expiresAtMs: number,
   source: CooldownSource,
   setAtMs: number,
-) {
-  withDb(db => {
-    db.prepare(`
+): boolean | undefined {
+  // #1893/#1877: an expired row is free to replace. An unexpired row is
+  // replaced only when the new bench is at least as long, and a heuristic
+  // guess must not take over authoritative, credit or tier provenance.
+  // A missing row is not a hold: callers that delete the row still insert.
+  return withDb(db => {
+    const result = db.prepare(`
       INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms)
       VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(platform, model_id, key_id)
-      DO UPDATE SET expires_at_ms = excluded.expires_at_ms,
-                    source = excluded.source,
-                    set_at_ms = excluded.set_at_ms
+      ON CONFLICT(platform, model_id, key_id) DO UPDATE SET
+        expires_at_ms = excluded.expires_at_ms,
+        source = excluded.source,
+        set_at_ms = excluded.set_at_ms
+      WHERE rate_limit_cooldowns.expires_at_ms <= excluded.set_at_ms
+         OR (
+           excluded.expires_at_ms >= rate_limit_cooldowns.expires_at_ms
+           AND (
+             excluded.source != 'heuristic'
+             OR rate_limit_cooldowns.source IN ('heuristic', 'checkin')
+           )
+         )
     `).run(platform, modelId, keyId, expiresAtMs, source, setAtMs);
+    return Number(result.changes ?? 0) > 0;
   });
 }
 
@@ -1239,8 +1300,21 @@ export function setCooldown(
   const key = `${platform}:${modelId}:${keyId}:cooldown`;
   const now = Date.now();
   const expiresAtMs = now + durationMs;
-  cooldowns.set(key, expiresAtMs);
-  persistCooldown(platform, modelId, keyId, expiresAtMs, source, now);
+  // Never shorten an unexpired bench, and never let a heuristic guess replace
+  // an authoritative, credit or tier hold (#1877). Update memory only when the
+  // row accepted the write. If the database is down, keep any longer in-memory
+  // hold and do not let a heuristic relabel it; a fresh bench with nothing held
+  // still lands in memory so routing backs off without the row.
+  const written = persistCooldown(platform, modelId, keyId, expiresAtMs, source, now);
+  if (written) {
+    cooldowns.set(key, expiresAtMs);
+    return;
+  }
+  if (written === undefined) {
+    const current = cooldowns.get(key) ?? 0;
+    if (current > now && (expiresAtMs <= current || source === 'heuristic')) return;
+    cooldowns.set(key, expiresAtMs);
+  }
 }
 
 export function isOnCooldown(platform: string, modelId: string, keyId: number): boolean {
@@ -1440,7 +1514,7 @@ export function getRateLimitStatus(
 
   return {
     rpm: { used: requestCount(platform, modelId, keyId, MINUTE, now), limit: limits.rpm },
-    rpd: { used: requestCount(platform, modelId, keyId, DAY, now), limit: limits.rpd },
+    rpd: { used: requestCount(platform, modelId, keyId, dailyWindowMs(platform, now), now), limit: limits.rpd },
     tpm: { used: tokenCount(platform, modelId, keyId, MINUTE, now), limit: limits.tpm },
   };
 }

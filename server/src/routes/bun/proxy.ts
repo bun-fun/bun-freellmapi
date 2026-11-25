@@ -15,8 +15,12 @@ const STICKY_TTL_MS = 30 * 60 * 1000;
 
 function getSessionKey(messages: ChatMessage[]): string {
   const firstUser = messages.find(m => m.role === 'user');
-  if (!firstUser || typeof firstUser.content !== 'string') return '';
-  return `${firstUser.content.slice(0, 100)}:${messages.length > 2 ? 'multi' : 'single'}`;
+  // #1894: read the first user turn as text — array/tool-block content must
+  // still identify the conversation, or sticky routing silently never applies
+  // to the clients that send blocks.
+  const text = firstUser ? contentToString(firstUser.content ?? '') : '';
+  if (!text) return '';
+  return `${text.slice(0, 100)}:${messages.length > 2 ? 'multi' : 'single'}`;
 }
 
 function getStickyModel(messages: ChatMessage[]): number | undefined {

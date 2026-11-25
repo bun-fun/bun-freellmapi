@@ -129,7 +129,7 @@ function resolveEndpointRef(ref: { keyId?: number; baseUrl?: string }): CustomEn
 // Cloud metadata / link-local addresses are rejected outright; private ranges
 // too when FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set.
 async function rejectUnsafeBaseUrl(baseUrl: string): Promise<Response | null> {
-  const verdict = await assessProviderUrl(baseUrl);
+  const verdict = await assessProviderUrl(baseUrl, { allowUnresolved: true });
   if (verdict.allowed) return null;
   return jsonResponse({ error: { message: `baseUrl rejected: ${verdict.reason}` } }, 400);
 }
@@ -1134,7 +1134,7 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
         const baseUrl = normalizeBaseUrl(key.baseUrl);
         let verdict = urlVerdicts.get(baseUrl);
         if (!verdict) {
-          verdict = await assessProviderUrl(baseUrl);
+          verdict = await assessProviderUrl(baseUrl, { allowUnresolved: true });
           urlVerdicts.set(baseUrl, verdict);
         }
         if (!verdict.allowed) {

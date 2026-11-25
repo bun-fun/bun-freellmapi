@@ -19,6 +19,9 @@ import { extractThinkTagsFromStream } from '../lib/think-tags.js';
 export interface ProviderHttpError extends Error {
   status?: number;
   retryAfterMs?: number;
+  /** #1897: the upstream rejected the request itself ('upstream'/'request') or
+   *  the catalog id ('model') rather than judging this key's health. */
+  providerRejection?: 'upstream' | 'request' | 'model';
 }
 
 /** Upper bound on a provider-supplied back-off. A malformed or hostile
@@ -33,7 +36,9 @@ const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 export function parseRetryAfterMs(value: string | null | undefined): number | undefined {
   if (!value) return undefined;
   const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) return Math.min(Number(trimmed) * 1000, MAX_RETRY_AFTER_MS);
+  // Delta-seconds, fractional ones too: Date.parse('1.5') reads as a date in 2001 and would
+  // turn a 1.5 s back-off into an immediate retry.
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.min(Math.round(Number(trimmed) * 1000), MAX_RETRY_AFTER_MS);
   const when = Date.parse(trimmed);
   if (!Number.isNaN(when)) {
     return Math.min(Math.max(0, when - Date.now()), MAX_RETRY_AFTER_MS);
@@ -143,9 +148,15 @@ function safeStringify(value: unknown): string {
 export function providerHttpError(res: Response, message: string, body?: unknown): ProviderHttpError {
   const err = new Error(message) as ProviderHttpError;
   err.status = res.status;
+  err.providerRejection = 'upstream';
   const retryAfterMs = parseRetryAfterMs(res.headers?.get('retry-after')) ?? parseStatedRetryMs(body);
   if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
   return err;
+}
+
+/** #1897: an adapter cannot serve this request or model, though another route may. */
+export function providerRequestError(message: string, kind: 'request' | 'model'): ProviderHttpError {
+  return Object.assign(new Error(message), { status: 400, providerRejection: kind });
 }
 
 // Extended sampling knobs (top_k, seed, penalties, logit_bias, logprobs,
