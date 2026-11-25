@@ -684,7 +684,7 @@ function formatDateTime(value: string | null | undefined, locale: Locale) {
  *
  * The collapsed row is deliberately wordless, as the version row it replaces was
  * (#703): a proper noun, a version number, an arrow and icons, so it reads the
- * same in all 60 shipped locales. Words only appear behind the button, in the
+ * same in every shipped locale. Words only appear behind the button, in the
  * dialog, where the commits and the deployment-specific upgrade command are —
  * and those strings are translated.
  *

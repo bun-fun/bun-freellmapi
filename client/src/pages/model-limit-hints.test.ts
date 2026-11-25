@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { SUPPORTED_LOCALES } from '../i18n/locale-config'
 
 // #870: RPM/RPD/TPM/TPD were bare acronyms sharing one generic hint
 // ("Leave blank for no limit."), so nothing on screen said what they stood
@@ -34,7 +35,7 @@ describe('rate-limit field hints', () => {
   })
 
   it('translates all four hints in every locale, and keeps them distinct', () => {
-    expect(locales.length).toBeGreaterThan(50)
+    expect(locales.sort()).toEqual([...SUPPORTED_LOCALES].sort())
     for (const locale of locales) {
       const strings = models(locale)
       const values = FIELDS.map(field => strings[`limit${field}Hint`])

@@ -31,20 +31,9 @@ function matchBrowserLocale(browserLocale: string): Locale | null {
   const exact = supportedByLowerCase.get(normalized)
   if (exact) return exact
 
-  const [primary, regionOrScript] = normalized.split('-')
-  if (primary === 'zh') {
-    return regionOrScript === 'tw'
-      || regionOrScript === 'hk'
-      || regionOrScript === 'mo'
-      || regionOrScript === 'hant'
-      ? 'zh-TW'
-      : 'zh-CN'
-  }
-  if (primary === 'pt') return regionOrScript === 'pt' ? 'pt-PT' : 'pt-BR'
-  // Browsers report Norwegian as nb/nn and Filipino as fil; snap those to
-  // our nearest dictionaries.
-  if (primary === 'nb' || primary === 'nn') return 'no'
-  if (primary === 'fil') return 'tl'
+  const [primary] = normalized.split('-')
+  // Every Chinese variant maps onto the one dictionary we ship.
+  if (primary === 'zh') return 'zh-CN'
 
   return supportedByLowerCase.get(primary) ?? null
 }
