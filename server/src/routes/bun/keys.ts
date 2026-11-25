@@ -4,6 +4,7 @@ import { encrypt, decrypt, maskKey } from '../../lib/crypto.js';
 import { jsonResponse } from '../../lib/json.js';
 import { z } from 'zod';
 import { resolveProvider, getAllProviders } from '../../providers/index.js';
+import { parseModelScope } from '../../lib/model-scope.js';
 import { resolveCustomEndpointKey, customEndpointKeyIds } from '../../services/custom-endpoint.js';
 import { normalizeBaseUrl } from '../../lib/endpoint-scope.js';
 import { assessProviderUrl } from '../../lib/url-guard.js';
@@ -386,6 +387,12 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
         createdAt: row.created_at,
         lastCheckedAt: row.last_checked_at,
         lastHealthError: row.last_health_error ?? null,
+        // #657: parsed per-key model scope (null = unscoped). The row is
+        // fetched with SELECT * so model_scope_json is already in hand.
+        modelScope: (() => {
+          const scope = parseModelScope(row.model_scope_json);
+          return scope ? [...scope] : null;
+        })(),
         models: row.platform === 'custom' ? (modelsByEndpoint.get(endpointOf(Number(row.id))) ?? []) : undefined,
         cooldowns: cooldowns.map(c => ({
           modelId: c.modelId,
@@ -706,7 +713,7 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
     }
 
     const updates: string[] = [];
-    const values: any[] = [];
+    const values: Array<string | number | null> = [];
     if (typeof body.label === 'string') {
       updates.push('label = ?');
       values.push(body.label);
@@ -715,13 +722,51 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
       updates.push('enabled = ?');
       values.push(body.enabled ? 1 : 0);
     }
+    // #657: per-key model scope. Resolve it once and attach the resulting
+    // value to the response so the dialog reads back exactly what it saved.
+    let finalScope: string[] | null = null;
+    if (body.modelScope !== undefined) {
+      const scope = body.modelScope as unknown;
+      if (scope === null) {
+        finalScope = null;
+        updates.push('model_scope_json = ?');
+        values.push(null);
+      } else if (Array.isArray(scope)) {
+        const ids = scope as unknown[];
+        if (ids.length === 0) {
+          finalScope = null;
+          updates.push('model_scope_json = ?');
+          values.push(null);
+        } else {
+          if (ids.length > 100) {
+            return jsonResponse(
+              { error: { message: 'modelScope: at most 100 entries' } }, 400,
+            );
+          }
+          for (const m of ids) {
+            if (typeof m !== 'string' || m.length === 0 || m.length > 200) {
+              return jsonResponse(
+                { error: { message: 'modelScope: entries must be non-empty strings of max length 200' } }, 400,
+              );
+            }
+          }
+          finalScope = [...new Set(ids as string[])];
+          updates.push('model_scope_json = ?');
+          values.push(JSON.stringify(finalScope));
+        }
+      } else {
+        return jsonResponse(
+          { error: { message: 'modelScope must be an array of model ids or null' } }, 400,
+        );
+      }
+    }
     if (updates.length === 0) {
       return jsonResponse({ error: { message: 'No valid fields to update' } }, 400);
     }
     values.push(id);
     db.prepare(`UPDATE api_keys SET ${updates.join(', ')} WHERE id = ?`).run(...values);
 
-    return jsonResponse({ success: true });
+    return jsonResponse({ success: true, modelScope: finalScope });
   }
 
   // Clear every active cooldown for one key — an escalated cooldown can bench a
