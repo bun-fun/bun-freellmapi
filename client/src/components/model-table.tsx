@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
@@ -9,6 +9,7 @@ import { Tooltip } from '@/components/tooltip'
 import {
   cleanQuotaLabel,
   formatContext,
+  formatTokens,
   groupMaxContext,
   groupQuotaBadge,
   isGroupDepleted,
@@ -63,11 +64,14 @@ function rangeOf(values: (number | undefined)[]): { min: number; max: number } |
   return { min: Math.min(...nums), max: Math.max(...nums) }
 }
 
-// A group's axis as a min–max band across its providers, collapsing to the
-// plain single-value bar when the providers agree (or there is only one).
-// Groups show the true spread instead of silently promoting the best member's
-// number to the whole group (#580).
-function AxisRangeBar({ values, color }: { values: (number | undefined)[]; color: string }) {
+// A group's axis across its providers, collapsing to the plain single-value bar
+// when the providers agree (or there is only one). Groups show the true spread
+// instead of silently promoting the best member's number to the whole group
+// (#580). Drawn as a solid fill up to the weakest provider plus a faded
+// stretch up to the strongest, so it lines up with the filled single-provider
+// bars around it: a band floating mid-track (or a 4% sliver for a narrow
+// spread) read as a broken bar.
+export function AxisRangeBar({ values, color }: { values: (number | undefined)[]; color: string }) {
   const range = rangeOf(values)
   if (range === null) return <AxisBar value={undefined} color={color} />
   const lo = Math.round(range.min * 100)
@@ -77,8 +81,14 @@ function AxisRangeBar({ values, color }: { values: (number | undefined)[]; color
     <div className="flex items-center gap-1.5">
       <div className="relative h-1.5 w-12 rounded-full bg-muted overflow-hidden">
         <div
-          className="absolute inset-y-0 rounded-full"
-          style={{ left: `${lo}%`, width: `${Math.max(4, hi - lo)}%`, backgroundColor: color }}
+          data-part="spread"
+          className="absolute inset-y-0 left-0 rounded-full opacity-35"
+          style={{ width: `${hi}%`, backgroundColor: color }}
+        />
+        <div
+          data-part="floor"
+          className="absolute inset-y-0 left-0 rounded-full"
+          style={{ width: `${lo}%`, backgroundColor: color }}
         />
       </div>
       <span className="font-mono text-[11px] text-muted-foreground tabular-nums min-w-7 text-right whitespace-nowrap">
@@ -231,7 +241,11 @@ export function RowContent({
               as if it were fact. */}
           {[
             (row.monthlyTokenBudgetTokens ?? 0) > 0
-              ? t('models.tokPerMonth', { count: row.monthlyTokenBudget }) + (row.keyCount > 1 ? ` × ${row.keyCount}` : '')
+              ? t('models.tokPerMonth', {
+                  count: row.monthlyTokenBudgetDerived
+                    ? formatTokens((row.monthlyTokenBudgetTokens ?? 0) / Math.max(1, row.keyCount))
+                    : row.monthlyTokenBudget,
+                }) + (row.keyCount > 1 ? ` × ${row.keyCount}` : '')
               : null,
             row.rpmLimit ? t('models.rpmLimit', { count: row.rpmLimit }) : null,
             row.rpdLimit ? t('models.rpdLimit', { count: row.rpdLimit }) : null,
@@ -268,13 +282,78 @@ export const dragDots = (
   </svg>
 )
 
+// The rank cell, editable in manual mode (#1317). Dragging a model from rank
+// 140 to rank 3 across a long chain is dozens of rows of pointer travel; an
+// operator with a target rank in mind should just type it. The number is a
+// button that swaps in a tiny inline input: Enter commits, Escape cancels,
+// blur commits (matching how lightweight inline editors behave in spreadsheets
+// and OS file renames). Out-of-range or unparseable values are clamped by the
+// caller; an unchanged rank just closes the editor.
+export function RankEditor({ rank, onMoveRank }: { rank: number; onMoveRank: (toRank: number) => void }) {
+  const { t } = useI18n()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  // Set once the edit is settled (Enter, Escape or blur). Unmounting a focused
+  // input can fire blur after Escape/Enter already ran, so without this guard
+  // Escape could fall through to the blur-commit path, or Enter commit twice.
+  const settled = useRef(false)
+
+  function commit() {
+    if (settled.current) return
+    settled.current = true
+    setEditing(false)
+    const n = Number.parseInt(draft, 10)
+    if (Number.isFinite(n) && n > 0 && n !== rank) onMoveRank(n)
+  }
+
+  function cancel() {
+    settled.current = true
+    setEditing(false)
+  }
+
+  if (editing) {
+    return (
+      <input
+        type="number"
+        min={1}
+        autoFocus
+        value={draft}
+        onChange={e => setDraft(e.target.value)}
+        onClick={e => e.stopPropagation()}
+        onBlur={commit}
+        onKeyDown={e => {
+          e.stopPropagation()
+          if (e.key === 'Enter') commit()
+          if (e.key === 'Escape') cancel()
+        }}
+        aria-label={t('models.moveToRank')}
+        className="w-9 rounded border bg-background px-1 py-0.5 text-center font-mono text-xs tabular-nums"
+      />
+    )
+  }
+  return (
+    <button
+      type="button"
+      onClick={e => { e.stopPropagation(); settled.current = false; setDraft(String(rank)); setEditing(true) }}
+      title={t('models.moveToRank')}
+      aria-label={t('models.moveToRank')}
+      className="w-full text-center font-mono text-xs text-muted-foreground tabular-nums underline decoration-dotted decoration-transparent underline-offset-2 hover:decoration-current hover:text-foreground transition-colors"
+    >
+      {rank}
+    </button>
+  )
+}
+
 // The collapsed header row for a logical-model group: name, provider count,
 // union vision/tools badges, the best member's axis bars + score, and a single
 // switch that enables/disables every provider in the group.
-export function GroupHeaderCells({ group, rank, dragHandle, onToggleGroup, allRows, rateUsage }: {
+export function GroupHeaderCells({ group, rank, dragHandle, editableRank, onMoveRank, onToggleGroup, allRows, rateUsage }: {
   group: ModelGroupRow
   rank: number
   dragHandle?: ReactNode
+  // Manual mode only: renders the rank as a click-to-type jump editor (#1317).
+  editableRank?: boolean
+  onMoveRank?: (toRank: number) => void
   onToggleGroup: (memberIds: number[], enabled: boolean) => void
   // Every configured row, for endpoint disambiguation. Two relays serving one
   // model id land in different display groups the moment one copy is renamed,
@@ -319,7 +398,11 @@ export function GroupHeaderCells({ group, rank, dragHandle, onToggleGroup, allRo
   return (
     <>
       <td className="py-2 pl-3 pr-1 w-6 align-middle">{dragHandle ?? <span className="text-muted-foreground/30 select-none">·</span>}</td>
-      <td className="py-2 pr-2 w-6 text-center font-mono text-xs text-muted-foreground tabular-nums align-middle">{rank}</td>
+      <td className="py-2 pr-2 w-6 text-center font-mono text-xs text-muted-foreground tabular-nums align-middle">
+        {editableRank && onMoveRank
+          ? <RankEditor rank={rank} onMoveRank={onMoveRank} />
+          : rank}
+      </td>
       <td className="py-2 pr-3 align-middle">
         <div className="flex items-center gap-1.5 min-w-0">
           <Link to={`/models/chat/${detailId}`} aria-label={t('models.viewProviders')} onClick={e => e.stopPropagation()} className="flex items-center gap-2 flex-wrap text-left min-w-0">
@@ -381,9 +464,11 @@ export function GroupHeaderCells({ group, rank, dragHandle, onToggleGroup, allRo
   )
 }
 
-export function SortableGroupRow({ group, rank, onToggleGroup, allRows, rateUsage }: {
+export function SortableGroupRow({ group, rank, editableRank, onMoveRank, onToggleGroup, allRows, rateUsage }: {
   group: ModelGroupRow
   rank: number
+  editableRank?: boolean
+  onMoveRank?: (toRank: number) => void
   onToggleGroup: (memberIds: number[], enabled: boolean) => void
   allRows?: readonly Row[]
   rateUsage?: ReadonlyMap<number, RateLimitUsageRow>
@@ -414,7 +499,7 @@ export function SortableGroupRow({ group, rank, onToggleGroup, allRows, rateUsag
       onClick={() => navigate(`/models/chat/${detailId}`)}
       className={`group/row border-b last:border-0 bg-card cursor-pointer transition-colors hover:[&>td]:bg-muted/50 [&>td:first-child]:rounded-l-lg [&>td:last-child]:rounded-r-lg ${isDragging ? 'opacity-50' : ''} ${anyEnabled ? (depleted ? 'opacity-60' : '') : 'opacity-50'}`}
     >
-      <GroupHeaderCells group={group} rank={rank} dragHandle={handle} onToggleGroup={onToggleGroup} allRows={allRows} rateUsage={rateUsage} />
+      <GroupHeaderCells group={group} rank={rank} dragHandle={handle} editableRank={editableRank} onMoveRank={onMoveRank} onToggleGroup={onToggleGroup} allRows={allRows} rateUsage={rateUsage} />
     </tr>
   )
 }

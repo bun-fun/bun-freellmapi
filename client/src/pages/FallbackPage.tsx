@@ -15,28 +15,29 @@ import {
   sortableKeyboardCoordinates,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable'
-import { Boxes, Search, X } from 'lucide-react'
+import { Boxes, ChevronDown, Search, X } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useI18n } from '@/i18n'
 import { apiFetch } from '@/lib/api'
+import { toast } from '@/lib/toast'
 import {
   buildGroups,
+  clampRankToIndex,
+  isGroupDepleted,
   groupMatchesQuery,
   groupMaxContext,
   type FallbackEntry,
   type ModelGroupRow,
+  type RateLimitUsageData,
   type RoutingData,
   type RoutingStrategy,
   type RoutingWeights,
   type KeySelectionStrategy,
-  type PeakHoursConfig,
-  isPeakExemptStrategy,
   type Row,
   type TokenUsageData,
 } from '@/lib/routing'
 import { Button } from '@/components/ui/button'
 import { CustomWeightsPopover } from '@/components/custom-weights-popover'
-import { PeakHoursControls } from '@/components/peak-hours-controls'
 import { EmptyState } from '@/components/empty-state'
 import { GettingStarted } from '@/components/getting-started'
 import { GroupHeaderCells, ModelTableHead, SortableGroupRow } from '@/components/model-table'
@@ -47,6 +48,11 @@ import { FloatingBar } from '@/components/floating-bar'
 import { ModelsTabs } from '@/components/models-tabs'
 import { Tooltip } from '@/components/tooltip'
 import { PenaltyInspector } from '@/components/penalty-inspector'
+import { PeakHoursControls } from '@/components/peak-hours-controls'
+import { ReliabilityFloorControl } from '@/components/reliability-floor-control'
+import { ProviderMomentControl } from '@/components/provider-moment-control'
+import { DecisionRoutingPopover, DecisionSetupGuide } from '@/components/decision-routing-popover'
+import { ChainManager } from '@/components/chain-manager'
 
 // `tKey` is the i18n suffix under `strategies.*` (label) and `strategies.*Blurb`.
 // It differs from the routing `key` for Manual, whose strategy id is 'priority'.
@@ -57,6 +63,7 @@ const STRATEGIES: { key: RoutingStrategy; tKey: string }[] = [
   { key: 'fastest', tKey: 'fastest' },
   { key: 'reliable', tKey: 'reliable' },
   { key: 'custom', tKey: 'custom' },
+  { key: 'decision', tKey: 'decision' },
 ]
 
 // Minimum-context filter buckets for the Models page toolbar. `key` is the token
@@ -73,12 +80,32 @@ const CTX_BUCKETS: { key: number; label?: string; tKey?: string }[] = [
 // hundreds without a virtualization dependency (which would fight dnd-kit).
 const RENDER_CHUNK = 50
 
+// The secondary routing knobs (key selection, exploration, peak hours) live
+// behind a "More options" disclosure so the card opens on the strategy pills
+// alone. Collapse state is remembered per browser, the same way the chain
+// manager and the penalty inspector below remember theirs; a fresh install
+// (no stored value) starts collapsed.
+const OPTIONS_COLLAPSED_KEY = 'freellmapi.routingMoreOptions.collapsed'
+
+function readOptionsCollapsed(): boolean {
+  try {
+    const stored = localStorage.getItem(OPTIONS_COLLAPSED_KEY)
+    return stored === null ? true : stored === '1'
+  } catch {
+    return true
+  }
+}
+
 
 export default function FallbackPage() {
   const { t } = useI18n()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const [localEntries, setLocalEntries] = useState<FallbackEntry[] | null>(null)
+  // Staged edits carry the chain they were made against, so switching chains
+  // in the manager below discards them instead of letting one chain's unsaved
+  // rows be saved into another (#1021).
+  const [staged, setStaged] = useState<{ profileId: number | null; entries: FallbackEntry[] } | null>(null)
+  const [optionsCollapsed, setOptionsCollapsed] = useState(readOptionsCollapsed)
 
   // Catalog search + filter state (#343).
   const [search, setSearch] = useState('')
@@ -86,14 +113,45 @@ export default function FallbackPage() {
   const [filterTools, setFilterTools] = useState(false)
   const [minContext, setMinContext] = useState(0)
 
-  const { data: entries = [], isLoading } = useQuery<FallbackEntry[]>({
-    queryKey: ['fallback'],
-    queryFn: () => apiFetch('/api/fallback'),
+  // The table edits the ACTIVE chain, so it is part of this query's identity
+  // (#1021): keyed on 'fallback' alone, switching chains in the manager below
+  // re-rendered the previous chain's rows from cache, and a save then wrote
+  // them into the newly activated one. Held back until the active chain is
+  // known so the first paint is already the right chain's.
+  const { data: active, isPending: activePending } = useQuery<{ activeProfileId: number | null }>({
+    queryKey: ['profiles', 'active'],
+    queryFn: () => apiFetch('/api/profiles/active'),
   })
+  const activeProfileId = active?.activeProfileId ?? null
+
+  const { data: entries = [], isLoading: entriesLoading } = useQuery<FallbackEntry[]>({
+    queryKey: ['fallback', 'chain', activeProfileId],
+    // The chain id rides in the request itself (#1047): keyed-but-unpinned, a
+    // refetch racing an activation fetched "whichever chain is active by now"
+    // into the OLD chain's cache entry, and switching A→B→A then rendered (and
+    // could save) B's rows under A's name until a hard refresh.
+    queryFn: () => apiFetch(activeProfileId != null ? `/api/fallback?profile=${activeProfileId}` : '/api/fallback'),
+    enabled: !activePending,
+  })
+  const isLoading = activePending || entriesLoading
+
+  // Staged edits are DISCARDED when the active chain changes, not just hidden
+  // (#1047): merely masking them meant switching A→B→A resurrected A's stale
+  // unsaved rows over freshly fetched data, with only a refresh clearing them.
+  useEffect(() => {
+    setStaged(prev => (prev && prev.profileId !== activeProfileId ? null : prev))
+  }, [activeProfileId])
+
+  const localEntries = staged && staged.profileId === activeProfileId ? staged.entries : null
+  const setLocalEntries = (entries: FallbackEntry[] | null) =>
+    setStaged(entries === null ? null : { profileId: activeProfileId, entries })
 
   const { data: tokenUsage } = useQuery<TokenUsageData>({
     queryKey: ['fallback', 'token-usage'],
     queryFn: () => apiFetch('/api/fallback/token-usage'),
+    // Proxy traffic moves the used figures without any dashboard mutation to
+    // invalidate this query, so poll it like the routing table (#2030).
+    refetchInterval: 30_000,
   })
 
   const { data: routing } = useQuery<RoutingData>({
@@ -101,6 +159,19 @@ export default function FallbackPage() {
     queryFn: () => apiFetch('/api/fallback/routing'),
     refetchInterval: 15_000,
   })
+
+  // Time-window rate-limit usage (#876). One observer and one poll timer for the
+  // whole table — the row component reads it from a map instead of subscribing
+  // per row, which on a large catalog was hundreds of observers and timers.
+  const { data: rateLimitUsage } = useQuery<RateLimitUsageData>({
+    queryKey: ['fallback', 'rate-limit-usage'],
+    queryFn: () => apiFetch('/api/fallback/rate-limit-usage'),
+    refetchInterval: 15_000,
+  })
+  const rateUsageByModel = useMemo(
+    () => new Map((rateLimitUsage?.rows ?? []).map(r => [r.modelDbId, r])),
+    [rateLimitUsage],
+  )
 
   const saveMutation = useMutation({
     mutationFn: (data: { modelDbId: number; priority: number; enabled: boolean }[]) =>
@@ -111,13 +182,51 @@ export default function FallbackPage() {
     },
   })
 
+  // Per-model "On" switches persist immediately (#2024), like the switches on a
+  // model's own page. Only the toggled rows are sent, at their SAVED priority:
+  // PUT /api/fallback upserts row by row, so a partial list leaves the rest of
+  // the chain alone, and an unsaved reorder or bulk edit stays staged behind the
+  // Save bar instead of being committed by an unrelated click. Each write is
+  // pinned to the chain it was made against (?profile=, as the read is since
+  // #1047) and they run one at a time, so rapid clicks on one switch land in
+  // click order; the table refetches only once the last one settles, so an
+  // early response cannot repaint over a later click.
+  const toggleQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  const pendingTogglesRef = useRef(0)
+  const toggleMutation = useMutation({
+    mutationFn: ({ profileId, items }: {
+      profileId: number | null
+      items: { modelDbId: number; priority: number; enabled: boolean }[]
+    }) => {
+      const url = profileId != null ? `/api/fallback?profile=${profileId}` : '/api/fallback'
+      const run = () => apiFetch(url, { method: 'PUT', body: JSON.stringify(items) })
+      const queued = toggleQueueRef.current.then(run, run)
+      toggleQueueRef.current = queued.catch(() => {})
+      return queued
+    },
+    onMutate: () => { pendingTogglesRef.current += 1 },
+    onError: (err: Error, { profileId, items }) => {
+      // Put the failed switches back (unless a later click already moved them),
+      // in the cache and in any staged edit, so Save cannot resend them.
+      const failed = new Map(items.map(i => [i.modelDbId, i.enabled]))
+      const revert = (list: FallbackEntry[]) => list.map(e =>
+        failed.get(e.modelDbId) === e.enabled ? { ...e, enabled: !e.enabled } : e)
+      queryClient.setQueryData<FallbackEntry[]>(['fallback', 'chain', profileId], old => (old ? revert(old) : old))
+      setStaged(prev => (prev && prev.profileId === profileId ? { ...prev, entries: revert(prev.entries) } : prev))
+      if (err?.message) toast.error(err.message)
+    },
+    onSettled: () => {
+      pendingTogglesRef.current = Math.max(0, pendingTogglesRef.current - 1)
+      if (pendingTogglesRef.current === 0) queryClient.invalidateQueries({ queryKey: ['fallback'] })
+    },
+  })
+
   const strategyMutation = useMutation({
     mutationFn: (payload: {
-      strategy: RoutingStrategy
-      weights?: RoutingWeights
-      exploreEnabled?: boolean
-      keySelectionStrategy?: KeySelectionStrategy
-      peakHours?: Partial<PeakHoursConfig>
+      strategy: RoutingStrategy; weights?: RoutingWeights; exploreEnabled?: boolean
+      peakHoursAdjust?: boolean; peakStartHour?: number; peakEndHour?: number; peakTimezone?: string
+      keySelectionStrategy?: KeySelectionStrategy; cooldownCeilingMs?: number | null
+      decisionModel?: string; decisionMinProbability?: number
     }) =>
       apiFetch('/api/fallback/routing', { method: 'PUT', body: JSON.stringify(payload) }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['fallback', 'routing'] }),
@@ -125,13 +234,12 @@ export default function FallbackPage() {
 
   const strategy: RoutingStrategy = routing?.strategy ?? 'balanced'
   const keySelection: KeySelectionStrategy = routing?.keySelectionStrategy ?? 'auto'
-  const peakHours: PeakHoursConfig = routing?.peakHours ?? { enabled: false, startHour: 18, endHour: 6, timezone: 'UTC' }
-  const peakExempt = isPeakExemptStrategy(strategy)
   const isManual = strategy === 'priority'
 
-  // Merge fallback metadata with live scores, keyed by model (#1047: memoized
-  // so a refetch of the 15s routing poll doesn't rebuild every derived structure
-  // on each tick — that rebuild was the "absurdly slow" feel on big catalogs).
+  // Merge fallback metadata with live scores, keyed by model. Memoized (#1047):
+  // recomputing these over the whole catalog on every render — and the page
+  // renders once per landing query plus once per 15s poll — was a large part of
+  // the "absurdly slow" feel on big catalogs.
   const scoreById = useMemo(
     () => new Map((routing?.scores ?? []).map(s => [s.modelDbId, s])),
     [routing?.scores],
@@ -159,11 +267,19 @@ export default function FallbackPage() {
     saveMutation.mutate(allEntries.map(e => ({ modelDbId: e.modelDbId, priority: e.priority, enabled: e.enabled })))
   }
 
+  function toggleOptions() {
+    setOptionsCollapsed(prev => {
+      const next = !prev
+      try { localStorage.setItem(OPTIONS_COLLAPSED_KEY, next ? '1' : '0') } catch { /* ignore */ }
+      return next
+    })
+  }
+
   const hasChanges = localEntries !== null
 
   // ── Model unification: a model served by several providers is always shown as
   // one logical row that links to its own page (the on/off toggle was removed). ─
-  const orderedGroups = useMemo(() => buildGroups(rows, isManual), [rows, isManual])
+  const orderedGroups = useMemo(() => buildGroups(rows, isManual, rateUsageByModel), [rows, isManual, rateUsageByModel])
 
   // Catalog search + filters (#343). Filtering operates on whole logical-model
   // groups; rank stays the model's position in the full chain so the numbers
@@ -210,6 +326,31 @@ export default function FallbackPage() {
 
   function handleGroupToggle(memberIds: number[], enabled: boolean) {
     const ids = new Set(memberIds)
+    const flip = (list: FallbackEntry[]) => list.map(e => (ids.has(e.modelDbId) ? { ...e, enabled } : e))
+    const queryKey = ['fallback', 'chain', activeProfileId]
+    // A refetch already in flight would land the pre-click rows over the switch.
+    void queryClient.cancelQueries({ queryKey })
+    queryClient.setQueryData<FallbackEntry[]>(queryKey, old => (old ? flip(old) : old))
+    if (localEntries) setLocalEntries(flip(localEntries))
+    toggleMutation.mutate({
+      profileId: activeProfileId,
+      items: entries
+        .filter(e => ids.has(e.modelDbId))
+        .map(e => ({ modelDbId: e.modelDbId, priority: e.priority, enabled })),
+    })
+  }
+
+  // Bulk on/off over what is currently on screen (#895). Curating a chain by
+  // hand means turning most of the catalog off, which one row at a time over
+  // 200 models nobody does. It deliberately follows the filters: "search groq,
+  // disable all" is the useful gesture, and touching hidden rows would be a
+  // surprise. Unlike a single switch (#2024) it stages into localEntries and
+  // waits for Save, so a stray click cannot rewrite the whole chain at once.
+  const visibleMemberIds = visibleGroups.flatMap(g => g.members.map(m => m.modelDbId))
+  const visibleEnabledCount = visibleGroups.filter(g => g.members.some(m => m.enabled)).length
+
+  function handleBulkToggle(enabled: boolean) {
+    const ids = new Set(visibleMemberIds)
     setLocalEntries(allEntries.map(e => (ids.has(e.modelDbId) ? { ...e, enabled } : e)))
   }
 
@@ -221,6 +362,19 @@ export default function FallbackPage() {
     const unconfigured = allEntries.filter(e => e.keyCount === 0).map(e => e.modelDbId)
     const prio = new Map([...order, ...unconfigured].map((id, i) => [id, i + 1]))
     setLocalEntries(allEntries.map(e => ({ ...e, priority: prio.get(e.modelDbId) ?? e.priority })))
+  }
+
+  // Jump-to-rank (#1317): type a target rank instead of dragging a model across
+  // a long chain. Same staging path as drag — persistGroupOrder serializes the
+  // new display order into localEntries and Save commits it. The typed rank is
+  // clamped to the chain, so 1 means "front of the queue" and an over-the-end
+  // number means "last" without needing a validation error.
+  function handleMoveGroupRank(key: string, toRank: number) {
+    const oldI = orderedGroups.findIndex(g => g.key === key)
+    if (oldI < 0) return
+    const newI = clampRankToIndex(toRank, orderedGroups.length)
+    if (newI === oldI) return
+    persistGroupOrder(arrayMove(orderedGroups, oldI, newI))
   }
 
   // Reorder models (the failover priority order). Providers within a model are
@@ -261,90 +415,179 @@ export default function FallbackPage() {
                   speed: Math.round(routing.weights.speed * 100),
                   intelligence: Math.round(routing.weights.intelligence * 100),
                 })}
+                {/* These numbers are not the preset's while the peak-hours
+                    adjustment is firing, so say so right where they are read. */}
+                {routing.peakAdjusted && (
+                  <Tooltip text={t('strategies.peakActiveHint')}>
+                    <span className="ml-1 cursor-help underline decoration-dotted underline-offset-2">
+                      {t('strategies.peakActive')}
+                    </span>
+                  </Tooltip>
+                )}
               </span>
             )}
           </div>
 
-          <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border p-1">
-            {STRATEGIES.map(s => (
-              <Tooltip key={s.key} text={t(`strategies.${s.tKey}Blurb`)}>
-                <button
-                  disabled={strategyMutation.isPending}
-                  onClick={() => strategyMutation.mutate({ strategy: s.key })}
-                  className={`px-3 py-1.5 text-xs rounded-lg transition-colors ${
-                    s.key === strategy
-                      ? 'bg-foreground text-background font-medium'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-muted'
-                  }`}
-                >
-                  {t(`strategies.${s.tKey}`)}
-                </button>
-              </Tooltip>
-            ))}
-            {strategy === 'custom' && routing && (
-              <CustomWeightsPopover
-                saved={routing.customWeights}
-                saving={strategyMutation.isPending}
-                onSave={w => strategyMutation.mutate({ strategy: 'custom', weights: w })}
-              />
-            )}
-          </div>
+          {/* Pills left, the quiet "More options" disclosure right. Everything
+              secondary hangs off that toggle so the card reads as one choice. */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border p-1">
+              {STRATEGIES.map(s => {
+                const pillClass = `px-3 py-1.5 text-xs rounded-lg transition-colors ${
+                  s.key === strategy
+                    ? 'bg-foreground text-background font-medium'
+                    : 'text-muted-foreground hover:text-foreground hover:bg-muted'
+                }`
+                // Decision with nothing able to decide (#1354): the pill opens a
+                // setup guide instead of switching to a strategy that would
+                // route everything as Balanced.
+                const needsSetup = s.key === 'decision' && strategy !== 'decision' && routing?.decision && !routing.decision.ready
+                // The guide explains itself, so it skips the hover blurb, which
+                // would otherwise sit on top of the guide's buttons.
+                if (needsSetup && routing?.decision) {
+                  return (
+                    <DecisionSetupGuide key={s.key} status={routing.decision} className={pillClass}>
+                      {t(`strategies.${s.tKey}`)}
+                    </DecisionSetupGuide>
+                  )
+                }
+                return (
+                  <Tooltip key={s.key} text={t(`strategies.${s.tKey}Blurb`)}>
+                    <button
+                      disabled={strategyMutation.isPending}
+                      onClick={() => strategyMutation.mutate({ strategy: s.key })}
+                      className={pillClass}
+                    >
+                      {t(`strategies.${s.tKey}`)}
+                    </button>
+                  </Tooltip>
+                )
+              })}
+              {strategy === 'custom' && routing && (
+                <CustomWeightsPopover
+                  saved={routing.customWeights}
+                  saving={strategyMutation.isPending}
+                  onSave={w => strategyMutation.mutate({ strategy: 'custom', weights: w })}
+                />
+              )}
+              {strategy === 'decision' && routing?.decision && (
+                <DecisionRoutingPopover
+                  status={routing.decision}
+                  saving={strategyMutation.isPending}
+                  onSave={settings => strategyMutation.mutate({ strategy: 'decision', ...settings })}
+                />
+              )}
+            </div>
 
-          {/* Key selection (#919). A separate knob from the strategy above:
-              that one ranks MODELS, this one picks between several keys of
-              the same provider. Shown in every mode — manual chain order
-              still leaves the choice of key open. */}
-          <label className="mt-2 inline-flex items-center gap-2 text-xs text-muted-foreground">
-            <span>{t('strategies.keySelection')}</span>
-            <select
-              value={keySelection}
-              disabled={strategyMutation.isPending}
-              onChange={e => strategyMutation.mutate({ strategy, keySelectionStrategy: e.target.value as KeySelectionStrategy })}
-              className="rounded-lg border bg-background px-2 py-1.5 text-xs text-foreground"
+            <button
+              type="button"
+              onClick={toggleOptions}
+              aria-expanded={!optionsCollapsed}
+              className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
-              <option value="auto">{t('strategies.keySelectionAuto')}</option>
-              <option value="least-remaining">{t('strategies.keySelectionLeastRemaining')}</option>
-            </select>
-            <Tooltip text={t('strategies.keySelectionHint')}>
-              <span className="cursor-help underline decoration-dotted underline-offset-2">?</span>
-            </Tooltip>
-          </label>
+              {t('strategies.moreOptions')}
+              <ChevronDown className={`size-3.5 transition-transform ${optionsCollapsed ? '-rotate-90' : ''}`} />
+            </button>
+          </div>
 
           <p className="mt-2 text-xs text-muted-foreground">
             {isManual ? t('strategies.modeManualHint') : t('strategies.modeScoreHint')}
           </p>
 
-          {/* Exploration toggle (#685 follow-up): footnote-level on purpose —
-              a niche knob that gives unmeasured models a guaranteed chance to
-              be tried so they build reliability/speed data. Hidden in Manual
-              mode, where routeRequest ignores it. */}
-          {!isManual && (
-            <label className="mt-2 inline-flex items-center gap-2 text-xs text-muted-foreground">
-              <input
-                type="checkbox"
-                checked={routing?.exploreEnabled ?? false}
-                disabled={strategyMutation.isPending}
-                onChange={e => strategyMutation.mutate({ strategy, exploreEnabled: e.target.checked })}
-                className="size-3.5 accent-foreground"
-              />
-              <span>{t('strategies.explore')}</span>
-              <Tooltip text={t('strategies.exploreHint')}>
-                <span className="cursor-help underline decoration-dotted underline-offset-2">?</span>
-              </Tooltip>
-            </label>
+          {!optionsCollapsed && (
+            <div className="mt-3 flex flex-col items-start gap-2 border-t pt-3">
+              {/* Key selection (#919). A separate knob from the strategy above:
+                  that one ranks MODELS, this one picks between several keys of
+                  the same provider. Shown in every mode — manual chain order
+                  still leaves the choice of key open. */}
+              <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                <span>{t('strategies.keySelection')}</span>
+                <select
+                  value={keySelection}
+                  disabled={strategyMutation.isPending}
+                  onChange={e => strategyMutation.mutate({ strategy, keySelectionStrategy: e.target.value as KeySelectionStrategy })}
+                  className="rounded-lg border bg-background px-2 py-1.5 text-xs text-foreground"
+                >
+                  <option value="auto">{t('strategies.keySelectionAuto')}</option>
+                  <option value="least-remaining">{t('strategies.keySelectionLeastRemaining')}</option>
+                </select>
+                <Tooltip text={t('strategies.keySelectionHint')}>
+                  <span className="cursor-help underline decoration-dotted underline-offset-2">?</span>
+                </Tooltip>
+              </label>
+
+              {/* Cooldown ceiling (#952). Caps the router's OWN bench guesses
+                  (escalation ladder, 402/403 day benches); provider-stated
+                  retry times are never shortened. Shown in every mode: the
+                  ladder runs regardless of how models are ranked. */}
+              <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                <span>{t('strategies.cooldownCeiling')}</span>
+                <select
+                  value={routing?.cooldownCeilingMs == null ? '' : String(routing.cooldownCeilingMs)}
+                  disabled={strategyMutation.isPending}
+                  onChange={e => strategyMutation.mutate({ strategy, cooldownCeilingMs: e.target.value === '' ? null : Number(e.target.value) })}
+                  className="rounded-lg border bg-background px-2 py-1.5 text-xs text-foreground"
+                >
+                  <option value="">{t('strategies.cooldownCeilingDefault')}</option>
+                  <option value={String(10 * 60_000)}>{t('strategies.cooldownCeiling10m')}</option>
+                  <option value={String(60 * 60_000)}>{t('strategies.cooldownCeiling1h')}</option>
+                  <option value={String(6 * 60 * 60_000)}>{t('strategies.cooldownCeiling6h')}</option>
+                </select>
+                <Tooltip text={t('strategies.cooldownCeilingHint')}>
+                  <span className="cursor-help underline decoration-dotted underline-offset-2">?</span>
+                </Tooltip>
+              </label>
+
+              {/* Exploration toggle (#685 follow-up): a niche knob that gives
+                  unmeasured models a guaranteed chance to be tried so they build
+                  reliability/speed data. Hidden in Manual mode, where
+                  routeRequest ignores it. */}
+              {!isManual && (
+                <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={routing?.exploreEnabled ?? false}
+                    disabled={strategyMutation.isPending}
+                    onChange={e => strategyMutation.mutate({ strategy, exploreEnabled: e.target.checked })}
+                    className="size-3.5 accent-foreground"
+                  />
+                  <span>{t('strategies.explore')}</span>
+                  <Tooltip text={t('strategies.exploreHint')}>
+                    <span className="cursor-help underline decoration-dotted underline-offset-2">?</span>
+                  </Tooltip>
+                </label>
+              )}
+
+              {/* Peak-hours adjustment (#760): an opt-in tweak to the preset
+                  weights, and off it does nothing at all. Its "(peak hours)"
+                  marker on the weight summary above stays visible either way —
+                  that one explains live behaviour. */}
+              {!isManual && routing && (
+                <PeakHoursControls
+                  routing={routing}
+                  strategy={strategy}
+                  saving={strategyMutation.isPending}
+                  onSave={p => strategyMutation.mutate({ strategy, ...p })}
+                />
+              )}
+
+              {/* Minimum reliability floor (#filter): independent of the strategy
+                  snapshot — lives in settings, so it owns its own query/mutation.
+                  Shown in every mode; the floor pre-filters the candidate chain
+                  regardless of how models are ranked. */}
+              <ReliabilityFloorControl />
+              {/* Provider-moment failure attribution (#1347, opt-in): 429s, 5xx,
+                  timeouts and transport drops steer the key without counting
+                  against the model's reliability. Off by default. */}
+              <ProviderMomentControl />
+            </div>
           )}
 
-          {/* Peak-hours adjustment (#760). Hidden in Manual, which ignores it —
-              it is a reweight on top of a score, and Manual routes by rank. */}
-          {!isManual && (
-            <PeakHoursControls
-              config={peakHours}
-              saving={strategyMutation.isPending}
-              exempt={peakExempt}
-              onSave={patch => strategyMutation.mutate({ strategy, peakHours: patch })}
-            />
-          )}
         </section>
+
+        {/* Named fallback chains (#960/#895): list/create/activate/delete.
+            Activating a chain makes the table below edit that chain. */}
+        <ChainManager />
 
         <PenaltyInspector />
 
@@ -411,8 +654,32 @@ export default function FallbackPage() {
                     </button>
                   ))}
                 </div>
+                <div className="inline-flex items-center gap-1 rounded-xl border p-1" role="group" aria-label={t('models.bulkToggle')}>
+                  <Tooltip text={t('models.enableAllHint')}>
+                    <button
+                      onClick={() => handleBulkToggle(true)}
+                      disabled={visibleEnabledCount === visibleGroups.length}
+                      className="rounded-lg px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:hover:bg-transparent"
+                    >
+                      {t('models.enableAll')}
+                    </button>
+                  </Tooltip>
+                  <Tooltip text={t('models.disableAllHint')}>
+                    <button
+                      onClick={() => handleBulkToggle(false)}
+                      disabled={visibleEnabledCount === 0}
+                      className="rounded-lg px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:hover:bg-transparent"
+                    >
+                      {t('models.disableAll')}
+                    </button>
+                  </Tooltip>
+                </div>
               </div>
             </div>
+
+            <p className="text-xs text-muted-foreground">
+              {t('models.enabledOfShown', { enabled: visibleEnabledCount, shown: visibleGroups.length })}
+            </p>
 
             {filtersActive && (
               <div className="flex items-center justify-between text-xs text-muted-foreground">
@@ -438,7 +705,7 @@ export default function FallbackPage() {
                     <SortableContext items={renderedGroups.map(g => `grp:${g.key}`)} strategy={verticalListSortingStrategy}>
                       <tbody>
                         {renderedGroups.map(g => (
-                          <SortableGroupRow key={g.key} group={g} rank={rankByKey.get(g.key) ?? 0} onToggleGroup={handleGroupToggle} allRows={rows} />
+                          <SortableGroupRow key={g.key} group={g} rank={rankByKey.get(g.key) ?? 0} editableRank onMoveRank={r => handleMoveGroupRank(g.key, r)} onToggleGroup={handleGroupToggle} allRows={rows} rateUsage={rateUsageByModel} />
                         ))}
                       </tbody>
                     </SortableContext>
@@ -454,9 +721,9 @@ export default function FallbackPage() {
                       <tr
                         key={g.key}
                         onClick={() => navigate(`/models/chat/${encodeURIComponent(g.members[0].canonicalId ?? g.members[0].modelId)}`)}
-                        className={`group/row border-b last:border-0 cursor-pointer transition-colors hover:[&>td]:bg-muted/50 [&>td:first-child]:rounded-l-lg [&>td:last-child]:rounded-r-lg ${g.members.some(m => m.enabled) ? '' : 'opacity-50'}`}
+                        className={`group/row border-b last:border-0 cursor-pointer transition-colors hover:[&>td]:bg-muted/50 [&>td:first-child]:rounded-l-lg [&>td:last-child]:rounded-r-lg ${g.members.some(m => m.enabled) ? (isGroupDepleted(g.members, rateUsageByModel) ? 'opacity-60' : '') : 'opacity-50'}`}
                       >
-                        <GroupHeaderCells group={g} rank={rankByKey.get(g.key) ?? 0} onToggleGroup={handleGroupToggle} allRows={rows} />
+                        <GroupHeaderCells group={g} rank={rankByKey.get(g.key) ?? 0} onToggleGroup={handleGroupToggle} allRows={rows} rateUsage={rateUsageByModel} />
                       </tr>
                     ))}
                   </tbody>

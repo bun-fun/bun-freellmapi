@@ -2,1020 +2,254 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { initEncryptionKey } from '../lib/crypto.js';
-import {
-  fetchModelsDev,
-  filterFreeModels,
-  buildModelsDevEntries,
-} from '../services/modelsDev.js';
-import { seedCatalogModels } from '../services/catalog-seed.js';
+import { runMigrationsSync } from './migrate/runner.js';
+import { initEncryptionKey, isEncryptionKeyInitialized, probeStoredSecrets } from '../lib/crypto.js';
+import { restrictAllToOwner, restrictDirToOwner } from '../lib/file-permissions.js';
+import { bunSqliteFactory } from './bun-sqlite.js';
+import { nodeSqliteFactory } from './node-sqlite.js';
+import type { Db, DbFactory } from './types.js';
 
-const { Database } = (global as any).bun?.sqlite || require('bun:sqlite');
-export type DatabaseType = InstanceType<typeof Database>;
+export type { Db, DbFactory } from './types.js';
 
-const __filename = typeof import.meta.url === 'string' ? fileURLToPath(import.meta.url) : import.meta.url;
-const __dirname = path.dirname(__filename);
-const DB_PATH = path.join(__dirname, 'data', 'freeapi.db');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DB_PATH = path.resolve(__dirname, '../../data/freeapi.db');
 
-let db: DatabaseType;
+let db: Db;
 
-export function getDb(): DatabaseType {
+export function getDb(): Db {
   if (!db) {
-    throw new Error('Database not initialized. Call initDb() first.');
+    throw new Error('Database not initialized. Call initDb() or connectDb() first.');
   }
   return db;
 }
 
-export function closeDb(): void {
-  if (db) {
-    db.close();
-    db = null as any;
-  }
+export function getDefaultDbPath(): string {
+  return process.env.FREEAPI_DB_PATH?.trim() || DB_PATH;
 }
 
-export async function initDb(dbPath?: string): Promise<DatabaseType> {
-  const resolvedPath = dbPath ?? DB_PATH;
-  const isMemory = resolvedPath === ':memory:';
+/**
+ * Default factory: Bun's built-in `bun:sqlite` on platforms that run under Bun.
+ * Android/Termux still runs under Node, where the in-process driver is the
+ * built-in `node:sqlite` module instead.
+ */
+export function defaultDbFactory(platform: NodeJS.Platform = process.platform): DbFactory {
+  return platform === 'android' ? nodeSqliteFactory : bunSqliteFactory;
+}
 
-  if (!isMemory) {
+export function connectDb(
+  dbPath?: string,
+  opts?: {
+    /** Create the parent directory if absent. Default: true. Set false in
+     *  environments that do not have a writable local filesystem. */
+    ensureDir?: boolean;
+    /** Factory that constructs the raw Db connection. Default: bun:sqlite. */
+    factory?: DbFactory;
+  },
+): Db {
+  const resolvedPath = dbPath ?? getDefaultDbPath();
+  const isMemory = resolvedPath === ':memory:';
+  const ensureDir = opts?.ensureDir ?? true;
+  const factory = opts?.factory ?? defaultDbFactory();
+
+  // Gated on ensureDir along with the mkdir: that flag means "this process does
+  // not shape the filesystem here", and changing a directory's permissions is
+  // exactly that kind of change. It also keeps the warning below from firing on
+  // every boot in the read-only environments the flag exists for.
+  if (!isMemory && ensureDir) {
     const dataDir = path.dirname(resolvedPath);
+    let created = false;
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
+      created = true;
     }
+    // Before the connection, not after: on Windows the restriction is inherited,
+    // so hardening first means the database file is born protected instead of
+    // spending its first moments with whatever ACL the parent handed down.
+    restrictDataDir(dataDir, created);
   }
 
-  db = new Database(resolvedPath);
-  if (!isMemory) db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA foreign_keys = ON');
-
-  createTables(db);
-  ensureSchemaCompat(db);
-  initEncryptionKey(db);
-
-  const hasModels = db.prepare('SELECT COUNT(*) as cnt FROM models').get() as { cnt: number };
-  if (hasModels.cnt === 0) {
-    try {
-      await seedModelsFromModelsDev(db);
-    } catch (err) {
-      console.error('[DB] Failed to seed models from models.dev:', err);
-    }
+  db = factory(resolvedPath);
+  if (!isMemory) {
+    const walResult = db.pragma('journal_mode = WAL') as unknown;
+    const journalMode = Array.isArray(walResult)
+      ? (walResult[0] as { journal_mode?: unknown } | undefined)?.journal_mode
+      : walResult;
+    // Safe with WAL (no corruption risk; only the last commits can be lost on
+    // power failure) and avoids an fsync per commit on the hot path. Skipped
+    // when WAL did not take effect (some network mounts), where NORMAL with a
+    // rollback journal carries a small corruption risk.
+    if (String(journalMode).toLowerCase() === 'wal') db.pragma('synchronous = NORMAL');
   }
+  db.pragma('foreign_keys = ON');
+  // The dashboard and the proxy hot path write concurrently; without a busy
+  // timeout the loser of a write race gets SQLITE_BUSY immediately and the
+  // request fails. Five seconds is far longer than any write here takes.
+  db.pragma('busy_timeout = 5000');
 
-  // Seed catalog-managed platform models (agnes, reka, nara, bazaarlink, etc.)
-  // that are not in models.dev and would normally come from catalog-sync.
-  // Idempotent: only inserts rows for platforms with zero models.
-  try {
-    seedCatalogModels(db);
-  } catch (err) {
-    console.error('[DB] Failed to seed catalog models:', err);
-  }
-
-  ensureUnifiedKey(db);
-  ensureAdminUser(db);
+  if (!isMemory) restrictDbFilePermissions(resolvedPath);
 
   console.log(`Database initialized at ${resolvedPath}`);
   return db;
 }
 
-function createTables(db: DatabaseType) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS models (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      display_name TEXT NOT NULL,
-      intelligence_rank INTEGER NOT NULL,
-      speed_rank INTEGER NOT NULL,
-      size_label TEXT NOT NULL DEFAULT '',
-      rpm_limit INTEGER,
-      rpd_limit INTEGER,
-      tpm_limit INTEGER,
-      tpd_limit INTEGER,
-      monthly_token_budget TEXT NOT NULL DEFAULT '',
-      context_window INTEGER,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      supports_vision INTEGER NOT NULL DEFAULT 0,
-      supports_tools INTEGER NOT NULL DEFAULT 0,
-      key_id INTEGER,
-      source TEXT NOT NULL DEFAULT 'catalog',
-      dev_managed INTEGER NOT NULL DEFAULT 0,
-      UNIQUE(platform, model_id)
-    );
+/**
+ * Whether the directory holding the database may be restricted to this account.
+ *
+ * The sidecars can only be covered by the directory: SQLite creates `-wal` and
+ * `-shm` on the first write and deletes them on the last clean close, so at
+ * startup there is nothing there to chmod. But the directory is also shared
+ * state — FREEAPI_DB_PATH may point anywhere — and locking down a directory
+ * that is not ours is a worse outage than the leak it prevents. Pointing the DB
+ * at `/tmp/freeapi.db` must not chmod 0700 `/tmp`.
+ *
+ * So the rule is ownership by construction rather than a guess about what is
+ * safe. Two cases qualify, and nothing else does:
+ *
+ *   1. We just created the directory. Nothing else can be living in a directory
+ *      that did not exist a moment ago.
+ *   2. It is the built-in default data directory, which ships as ours.
+ *
+ * Case 2 is what covers the installed base: an existing deployment already has
+ * `server/data`, so case 1 alone would harden new installs and quietly leave
+ * every upgrade behind.
+ *
+ * An operator who points FREEAPI_DB_PATH at a dedicated directory can opt in
+ * with FREEAPI_DB_DIR_HARDENING=1, and one who dislikes the default can opt out
+ * with =0. It is a deliberate default-on-where-safe rather than a flag, because
+ * hardening that only runs when someone remembers to ask for it is the same
+ * class of failure as hardening nobody noticed had stopped running.
+ */
+export function shouldHardenDataDir(
+  dataDir: string,
+  created: boolean,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const override = parseDirHardeningOverride();
+  if (override !== undefined) return override;
+  if (created) return true;
 
-    CREATE TABLE IF NOT EXISTS api_keys (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      platform TEXT NOT NULL,
-      label TEXT NOT NULL DEFAULT '',
-      encrypted_key TEXT NOT NULL,
-      iv TEXT NOT NULL,
-      auth_tag TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'unknown',
-      enabled INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      last_checked_at TEXT,
-      base_url TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS requests (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      key_id INTEGER,
-      requested_model TEXT,
-      ttfb_ms INTEGER,
-      request_type TEXT NOT NULL DEFAULT 'chat',
-      status TEXT NOT NULL,
-      input_tokens INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0,
-      latency_ms INTEGER NOT NULL DEFAULT 0,
-      error TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS rate_limit_usage (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      key_id INTEGER NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('request', 'tokens')),
-      tokens INTEGER NOT NULL DEFAULT 0,
-      created_at_ms INTEGER NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS rate_limit_cooldowns (
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      key_id INTEGER NOT NULL,
-      expires_at_ms INTEGER NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (platform, model_id, key_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS fallback_config (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      model_db_id INTEGER NOT NULL REFERENCES models(id),
-      priority INTEGER NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      UNIQUE(model_db_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS profiles (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      emoji TEXT NOT NULL DEFAULT '',
-      color TEXT NOT NULL DEFAULT '#6366f1',
-      type TEXT NOT NULL DEFAULT 'custom',
-      is_favorite INTEGER NOT NULL DEFAULT 0,
-      sort_order INTEGER NOT NULL DEFAULT 0,
-      auto_sort TEXT,
-      layout_config TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS profile_models (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
-      model_db_id INTEGER NOT NULL REFERENCES models(id) ON DELETE CASCADE,
-      priority INTEGER NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      UNIQUE(profile_id, model_db_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      salt TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS sessions (
-      token_hash TEXT PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      expires_at_ms INTEGER NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS provider_quota_state (
-      platform TEXT NOT NULL,
-      key_id INTEGER NOT NULL,
-      quota_pool_key TEXT NOT NULL,
-      metric TEXT NOT NULL,
-      limit_value INTEGER,
-      remaining_value INTEGER,
-      reset_at TEXT,
-      reset_strategy TEXT NOT NULL DEFAULT 'unknown',
-      source TEXT NOT NULL DEFAULT 'probe',
-      confidence REAL NOT NULL DEFAULT 0,
-      notes TEXT,
-      observed_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (platform, key_id, quota_pool_key, metric)
-    );
-
-    CREATE TABLE IF NOT EXISTS provider_quota_observations (
-      id TEXT PRIMARY KEY,
-      platform TEXT NOT NULL,
-      key_id INTEGER NOT NULL,
-      provider_account_id TEXT,
-      model_id TEXT,
-      quota_pool_key TEXT NOT NULL,
-      metric TEXT NOT NULL,
-      status_code INTEGER,
-      limit_value INTEGER,
-      remaining_value INTEGER,
-      reset_at TEXT,
-      retry_after_ms INTEGER,
-      reset_strategy TEXT NOT NULL DEFAULT 'unknown',
-      source TEXT NOT NULL DEFAULT 'probe',
-      confidence REAL NOT NULL DEFAULT 0,
-      headers_json TEXT,
-      notes TEXT,
-      raw_json TEXT,
-      endpoint TEXT,
-      observed_at TEXT NOT NULL DEFAULT (datetime('now')),
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS embedding_models (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      display_name TEXT NOT NULL,
-      dimensions INTEGER NOT NULL,
-      max_input INTEGER,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      UNIQUE(platform, model_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS media_models (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      display_name TEXT NOT NULL,
-      modality TEXT NOT NULL DEFAULT 'image',
-      priority INTEGER NOT NULL DEFAULT 0,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      quota_label TEXT,
-      key_id INTEGER,
-      meta_json TEXT,
-      UNIQUE(platform, model_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS quirks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      provider TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      quirk_type TEXT NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      priority INTEGER NOT NULL DEFAULT 0,
-      config_json TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(provider, model_id, quirk_type)
-    );
-
-    CREATE TABLE IF NOT EXISTS quirk_targets (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      quirk_id INTEGER NOT NULL REFERENCES quirks(id) ON DELETE CASCADE,
-      target_type TEXT NOT NULL,
-      target_value TEXT NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_requests_created_at ON requests(created_at);
-    CREATE INDEX IF NOT EXISTS idx_requests_platform ON requests(platform);
-    CREATE INDEX IF NOT EXISTS idx_api_keys_platform ON api_keys(platform);
-    CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
-    CREATE INDEX IF NOT EXISTS idx_rate_limit_usage_lookup ON rate_limit_usage(platform, model_id, key_id, kind, created_at_ms);
-    CREATE INDEX IF NOT EXISTS idx_rate_limit_cooldowns_expires ON rate_limit_cooldowns(expires_at_ms);
-    CREATE INDEX IF NOT EXISTS idx_provider_quota_state_platform ON provider_quota_state(platform, key_id, updated_at);
-    CREATE INDEX IF NOT EXISTS idx_provider_quota_state_reset_at ON provider_quota_state(reset_at);
-  `);
+  // Windows paths are case-insensitive; comparing them case-sensitively would
+  // miss `C:\App\Data` vs `c:\app\data` and silently skip the default install.
+  const normalize = (p: string): string =>
+    platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+  return normalize(dataDir) === normalize(path.dirname(DB_PATH));
 }
 
-function ensureSchemaCompat(db: DatabaseType) {
-  // Playground conversations (upstream migration 20260820_000001; the Bun
-  // baseline creates tables in-code, so mirror it here idempotently).
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS playground_conversations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL DEFAULT '',
-      messages_json TEXT NOT NULL DEFAULT '[]',
-      model TEXT,
-      system_prompt TEXT,
-      created_at_ms INTEGER NOT NULL,
-      updated_at_ms INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_playground_conversations_updated
-      ON playground_conversations(updated_at_ms DESC);
-  `);
-
-  // Client profiles (upstream migration 20260805_000002, #411): per-client
-  // sk-cp-... keys with a server-enforced system prompt. Auth looks up the
-  // token_hash; encrypted_key/iv/auth_tag only render the masked dashboard key.
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS client_profiles (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      token_hash TEXT NOT NULL UNIQUE,
-      encrypted_key TEXT NOT NULL,
-      iv TEXT NOT NULL,
-      auth_tag TEXT NOT NULL,
-      system_prompt TEXT,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
-
-  // URL tokens (upstream migration 20260727_000001, #521) plus the agent
-  // compatibility defaults it seeds. Only the hash is stored; the prefix is
-  // for the dashboard list.
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS url_tokens (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      token_hash TEXT NOT NULL UNIQUE,
-      label TEXT NOT NULL DEFAULT '',
-      token_prefix TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      last_used_at TEXT,
-      revoked_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS idx_url_tokens_active
-      ON url_tokens(token_hash, revoked_at);
-  `);
-  db.prepare(
-    "INSERT INTO settings (key, value) VALUES ('ollama_emulation', 'off') ON CONFLICT(key) DO NOTHING",
-  ).run();
-  db.prepare(
-    "INSERT INTO settings (key, value) VALUES ('expose_cc_discovery_aliases', '0') ON CONFLICT(key) DO NOTHING",
-  ).run();
-
-  // Legacy baseline columns
-  ensureCol(db, 'models', 'supports_vision', 'INTEGER NOT NULL DEFAULT 0');
-  ensureCol(db, 'models', 'supports_tools', 'INTEGER NOT NULL DEFAULT 0');
-  ensureCol(db, 'models', 'key_id', 'INTEGER');
-  ensureCol(db, 'requests', 'key_id', 'INTEGER');
-  ensureCol(db, 'requests', 'requested_model', 'TEXT');
-  ensureCol(db, 'requests', 'ttfb_ms', 'INTEGER');
-  ensureCol(db, 'requests', 'request_type', "TEXT NOT NULL DEFAULT 'chat'");
-  ensureCol(db, 'api_keys', 'base_url', 'TEXT');
-  ensureCol(db, 'provider_quota_observations', 'retry_after_ms', 'INTEGER');
-  ensureCol(db, 'provider_quota_observations', 'raw_json', 'TEXT');
-  ensureCol(db, 'provider_quota_observations', 'endpoint', 'TEXT');
-  ensureCol(db, 'provider_quota_observations', 'created_at', "TEXT NOT NULL DEFAULT (datetime('now'))");
-
-  // Migration: request_client_info
-  ensureCol(db, 'requests', 'client_ip', 'TEXT');
-  ensureCol(db, 'requests', 'client_user_agent', 'TEXT');
-
-  // Migration: key_health_error
-  ensureCol(db, 'api_keys', 'last_health_error', 'TEXT');
-
-  // Migration: cooldown_probe_provenance
-  ensureCol(db, 'rate_limit_cooldowns', 'source', "TEXT NOT NULL DEFAULT 'heuristic'");
-  ensureCol(db, 'rate_limit_cooldowns', 'set_at_ms', 'INTEGER');
-
-  // Migration: model_source_provenance
-  ensureCol(db, 'models', 'source', "TEXT NOT NULL DEFAULT 'catalog'");
-
-  // models-dev-sync provenance: which `source='catalog'` rows were placed there
-  // by the periodic models.dev feed (as opposed to the signed catalog or the
-  // bundled catalog-seed). Only dev_managed rows are ever retired/disabled by
-  // the models.dev refresh, so a coexisting catalog can never be clobbered.
-  ensureCol(db, 'models', 'dev_managed', 'INTEGER NOT NULL DEFAULT 0');
-
-  // Migration: media_model_meta
-  ensureCol(db, 'media_models', 'meta_json', 'TEXT');
-
-  // Migration: media_models modality columns. The pre-merge table carried the
-  // modality under `media_type` (with no priority/quota_label/key_id), which the
-  // media services and catalog-sync read as `modality`. Add the missing columns
-  // and backfill the old name so existing installs' media dashboard works.
-  ensureMediaModelsColumns(db);
-  ensureEmbeddingModelsColumns(db);
-
-  // Migration: request_served_model
-  ensureCol(db, 'requests', 'served_model', 'TEXT');
-
-  // Migration: agent_compatibility
-  ensureCol(db, 'requests', 'client_agent', 'TEXT');
-
-  // Migration: auth-email — auth.ts expects an `email` column; the baseline
-  // table uses `username` + `salt`. Rebuild users to add email and make
-  // username/salt nullable so both schemas coexist. SQLite cannot DROP NOT
-  // NULL via ALTER TABLE, so we park child rows, rebuild, and restore.
-  ensureUsersEmailCompat(db);
-
-  // lib/auth.ts queries sessions.token/expires_at while services/auth.ts
-  // writes sessions.token_hash/expires_at_ms. ensureUsersEmailCompat below
-  // normalises both column sets so neither path breaks on a fresh or legacy
-  // database. Do NOT use ensureCol here — it would add stale legacy columns
-  // onto a table that was just rebuilt with the new schema.
-
-  // Create tables added by migrations BEFORE adding columns to them
-  ensureMigrationTables(db);
-
-  // Reconcile orphaned child rows that can accumulate when foreign_keys was
-  // OFF at backup/restore time (e.g. a backup created while the constraint was
-  // disabled, or a manual DELETE from the parent without cascade). These
-  // orphans cause immediate SQLITE_CONSTRAINT_FOREIGNKEY on the first write
-  // that touches the child table after PRAGMA foreign_keys = ON is enabled.
-  const orphanAttempts = db.prepare(`
-    DELETE FROM request_attempts
-     WHERE request_id NOT IN (SELECT id FROM requests)
-  `).run();
-  if (orphanAttempts.changes > 0) {
-    console.log(`[DB] Cleaned up ${orphanAttempts.changes} orphaned request_attempts rows`);
-  }
-  const orphanFallback = db.prepare(`
-    DELETE FROM fallback_config
-     WHERE model_db_id NOT IN (SELECT id FROM models)
-  `).run();
-  if (orphanFallback.changes > 0) {
-    console.log(`[DB] Cleaned up ${orphanFallback.changes} orphaned fallback_config rows`);
-  }
-
-  // Migration: custom_model_endpoint_identity — endpoint_scope + UNIQUE change
-  ensureCol(db, 'models', 'endpoint_scope', "TEXT NOT NULL DEFAULT ''");
-  ensureCol(db, 'models', 'paid_input_per_m', 'REAL');
-  ensureCol(db, 'models', 'paid_output_per_m', 'REAL');
-  ensureModelsEndpointScopeUnique(db);
-
-  // Migration: tombstone_provenance
-  ensureCol(db, 'catalog_model_tombstones', 'source', "TEXT NOT NULL DEFAULT 'user'");
-  ensureCol(db, 'catalog_model_tombstones', 'reason', 'TEXT');
-
-  // Migration: attempt_error_summary
-  ensureCol(db, 'request_attempts', 'error_summary', 'TEXT');
-
-  // Migration: key_model_scope (#657) — per-key model scopes. The baseline
-  // table predates this column; NULL scope is today's unscoped behaviour.
-  ensureCol(db, 'api_keys', 'model_scope_json', 'TEXT');
-
-  // Migration: profile_auto_include — new models join a profile automatically
-  // unless the operator opts out. Default 1 keeps the seeded Default chain's
-  // pre-existing behaviour.
-  ensureCol(db, 'profiles', 'auto_include_new_models', 'INTEGER NOT NULL DEFAULT 1');
-
-  // Migration: attempt_key_label — operator-facing key identifier on the
-  // failover ladder (#869).
-  ensureCol(db, 'request_attempts', 'key_label', 'TEXT');
-
-  // Migration: request_caller — which surface produced a request ('http' for
-  // the inference routes; /mcp and the dashboard write nothing).
-  ensureCol(db, 'requests', 'caller', 'TEXT');
-
-  // Migration: key_monthly_budget (#1158) — optional per-key request/token caps
-  // counted against the current UTC month. 0 = no cap, so existing installs
-  // are untouched.
-  ensureCol(db, 'api_keys', 'monthly_request_cap', 'INTEGER NOT NULL DEFAULT 0');
-  ensureCol(db, 'api_keys', 'monthly_token_cap', 'INTEGER NOT NULL DEFAULT 0');
+/** Tri-state, matching CSP_UPGRADE_INSECURE_REQUESTS in lib/config.ts: on, off,
+ *  or unset to leave the policy above in charge. */
+function parseDirHardeningOverride(): boolean | undefined {
+  const raw = process.env.FREEAPI_DB_DIR_HARDENING;
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'true' || lower === '1' || lower === 'yes') return true;
+  if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  return undefined;
 }
 
-function ensureMigrationTables(db: DatabaseType) {
-  // catalog_model_state migration
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS catalog_model_tombstones (
-      kind TEXT NOT NULL DEFAULT 'chat',
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (kind, platform, model_id)
-    );
-    CREATE TABLE IF NOT EXISTS model_overrides (
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      overrides_json TEXT NOT NULL DEFAULT '{}',
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (platform, model_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_catalog_model_tombstones_platform_model
-      ON catalog_model_tombstones(platform, model_id);
-  `);
+/** Emitted at most once: connectDb runs once in a server, but a test suite
+ *  reconnects constantly and does not need the same line each time. */
+let warnedUnhardenedDataDir = false;
 
-  // request_aggregates migration
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS request_hourly (
-      hour TEXT PRIMARY KEY,
-      total_requests INTEGER NOT NULL DEFAULT 0,
-      success_count INTEGER NOT NULL DEFAULT 0,
-      error_count INTEGER NOT NULL DEFAULT 0,
-      input_tokens INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_request_hourly_hour ON request_hourly(hour);
-  `);
-
-  // request_attempts migration
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS request_attempts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
-      ordinal INTEGER NOT NULL,
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      key_ordinal INTEGER NOT NULL,
-      outcome TEXT NOT NULL,
-      start_offset_ms INTEGER NOT NULL DEFAULT 0,
-      duration_ms INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_request_attempts_request_id
-      ON request_attempts(request_id, ordinal);
-  `);
-
-  // key_monthly_usage migration (#1158): a durable per-key monthly ledger that
-  // survives analytics pruning. The trigger keeps the total in lockstep with
-  // requests rows as they are inserted; IF NOT EXISTS makes both re-runs safe.
-  // The migration's one-off backfill is deliberately not mirrored here — it
-  // was already applied, and re-running it on every boot would double-count
-  // historical requests into a populated ledger.
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS key_monthly_usage (
-      key_id INTEGER NOT NULL,
-      month TEXT NOT NULL,
-      requests INTEGER NOT NULL DEFAULT 0,
-      tokens INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (key_id, month)
-    );
-    CREATE TRIGGER IF NOT EXISTS requests_key_monthly_usage
-    AFTER INSERT ON requests
-    WHEN NEW.key_id IS NOT NULL AND NEW.status = 'success'
-      AND strftime('%Y-%m', NEW.created_at) IS NOT NULL
-    BEGIN
-      INSERT INTO key_monthly_usage (key_id, month, requests, tokens)
-      VALUES (NEW.key_id, strftime('%Y-%m', NEW.created_at), 1,
-              MAX(0, NEW.input_tokens) + MAX(0, NEW.output_tokens))
-      ON CONFLICT(key_id, month) DO UPDATE SET
-        requests = requests + 1,
-        tokens = tokens + excluded.tokens;
-    END;
-  `);
-}
-
-// SQLite cannot DROP a table-level UNIQUE constraint via ALTER TABLE.
-// The endpoint_identity migration rebuilds the table to move uniqueness from
-// (platform, model_id) to (platform, model_id, endpoint_scope). We do the same
-// here, but only if the old constraint is still in place.
-function ensureModelsEndpointScopeUnique(db: DatabaseType) {
-  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='models'").get() as { sql: string } | undefined;
-  if (!schema) return;
-  // Only skip when endpoint_scope appears INSIDE a UNIQUE(...) constraint. A
-  // plain column mention (fresh baseline adds the column but keeps the old
-  // two-column unique) must not satisfy this check — otherwise the rebuild
-  // never runs and ON CONFLICT(platform, model_id, endpoint_scope) fails.
-  for (const match of schema.sql.matchAll(/UNIQUE\s*\(([^)]*)\)/gi)) {
-    if (/endpoint_scope/i.test(match[1])) return;
-  }
-
-  // Rebuild models with the new unique constraint, preserving all data.
-  // Same approach as the migration: park child rows, rebuild, restore.
-  const childTables = db.prepare(`
-    SELECT name FROM sqlite_master
-     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'models'
-     ORDER BY name
-  `).all() as { name: string }[];
-  const children = childTables.filter(t =>
-    (db.prepare(`PRAGMA foreign_key_list("${t.name}")`).all() as { table: string }[])
-      .some(fk => fk.table === 'models'));
-
-  const seqRow = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'models'")
-    .get() as { seq: number } | undefined;
-
-  for (const child of children) {
-    db.exec(`CREATE TEMP TABLE "_endpoint_identity_${child.name}" AS SELECT * FROM "${child.name}"`);
-    db.exec(`DELETE FROM "${child.name}"`);
-  }
-
-  // Get all existing column names to carry over
-  const cols = db.prepare('PRAGMA table_info(models)').all() as { name: string }[];
-  const colNames = cols.map(c => c.name).join(', ');
-
-  db.exec(`
-    CREATE TABLE models_endpoint_identity (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      display_name TEXT NOT NULL,
-      intelligence_rank INTEGER NOT NULL,
-      speed_rank INTEGER NOT NULL,
-      size_label TEXT NOT NULL DEFAULT '',
-      rpm_limit INTEGER,
-      rpd_limit INTEGER,
-      tpm_limit INTEGER,
-      tpd_limit INTEGER,
-      monthly_token_budget TEXT NOT NULL DEFAULT '',
-      context_window INTEGER,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      supports_vision INTEGER NOT NULL DEFAULT 0,
-      key_id INTEGER,
-      supports_tools INTEGER NOT NULL DEFAULT 0,
-      paid_input_per_m REAL,
-      paid_output_per_m REAL,
-      source TEXT NOT NULL DEFAULT 'catalog',
-      dev_managed INTEGER NOT NULL DEFAULT 0,
-      endpoint_scope TEXT NOT NULL DEFAULT '',
-      UNIQUE(platform, model_id, endpoint_scope)
-    );
-    INSERT INTO models_endpoint_identity (${colNames})
-      SELECT ${colNames} FROM models;
-    DROP TABLE models;
-    ALTER TABLE models_endpoint_identity RENAME TO models;
-  `);
-
-  if (seqRow) {
-    const restored = db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'models' AND seq < ?")
-      .run(seqRow.seq, seqRow.seq);
-    if (restored.changes === 0
-      && !db.prepare("SELECT 1 FROM sqlite_sequence WHERE name = 'models'").get()) {
-      db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('models', ?)").run(seqRow.seq);
+function restrictDataDir(dataDir: string, created: boolean): void {
+  if (!shouldHardenDataDir(dataDir, created)) {
+    if (!warnedUnhardenedDataDir) {
+      warnedUnhardenedDataDir = true;
+      console.log(
+        `[db] leaving permissions on ${dataDir} as they are: it is not a directory this server created. ` +
+        'The WAL sidecars written there inherit whatever it already grants. ' +
+        'Set FREEAPI_DB_DIR_HARDENING=1 if it belongs to this account alone.',
+      );
     }
-  }
-
-  for (const child of children) {
-    db.exec(`INSERT INTO "${child.name}" SELECT * FROM "_endpoint_identity_${child.name}"`);
-    db.exec(`DROP TABLE "_endpoint_identity_${child.name}"`);
-  }
-
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_models_endpoint_scope
-      ON models(endpoint_scope) WHERE endpoint_scope <> '';
-  `);
-}
-
-// Rebuild the users table to add `email` and relax `username`/`salt` to
-// nullable. auth.ts only inserts (email, password_hash), so the legacy
-// NOT NULL constraints on username and salt would reject new accounts on
-// a database that was bootstrapped with the baseline schema. Also rebuild
-// sessions to match auth.ts's expected schema (token_hash / expires_at_ms)
-// when the migration's version is what's on disk.
-function ensureUsersEmailCompat(db: DatabaseType) {
-  const userCols = (db.prepare('PRAGMA table_info(users)').all() as { name: string }[]);
-  const sessionCols = (db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]);
-  const sessionColNames = sessionCols.map(c => c.name);
-  const needsUsersRebuild = !userCols.some(c => c.name === 'email');
-  const hasTokenHash = sessionColNames.includes('token_hash');
-  const hasLegacyToken = sessionColNames.includes('token');
-  const needsSessionsRebuild = !hasTokenHash;
-
-  // Mixed-schema recovery: a prior boot rebuilt sessions to the new schema,
-  // then a later ensureCol call added stale legacy columns (token / expires_at)
-  // onto it. Drain them before proceeding so the migration sees a clean state.
-  if (hasTokenHash && hasLegacyToken) {
-    db.exec('ALTER TABLE sessions DROP COLUMN token');
-    db.exec('ALTER TABLE sessions DROP COLUMN expires_at');
-    console.log('[DB] Stripped stale legacy sessions columns (token, expires_at)');
-  }
-
-  if (!needsUsersRebuild && !needsSessionsRebuild) return;
-
-  // If a prior boot crashed mid-rebuild, a leftover `users_email_compat` table
-  // from that run blocks CREATE TABLE on the next boot. Drain it so we can
-  // start fresh. Same for the temp park tables below — use DROP TABLE IF
-  // EXISTS to swallow leftovers from interrupted runs.
-  db.exec('DROP TABLE IF EXISTS users_email_compat');
-  db.exec('DROP TABLE IF EXISTS "_park_sessions"');
-  db.exec('DROP TABLE IF EXISTS "_park_old_sessions"');
-
-  // Park any existing data
-  const hasSessions = sessionCols.length > 0;
-  // True when the users rebuild below drops sessions to satisfy the FK. The
-  // table must be recreated afterwards even though its shape already matches
-  // auth.ts — otherwise a fresh baseline database (users without `email`,
-  // sessions already in token_hash shape) loses its sessions table entirely
-  // and dashboard login fails with "no such table: sessions".
-  let droppedSessions = false;
-  if (hasSessions) {
-    db.exec('CREATE TEMP TABLE "_park_sessions" AS SELECT * FROM sessions');
-  }
-
-  if (needsUsersRebuild) {
-    const existingRows = db.prepare('SELECT id, username, password_hash, salt, created_at FROM users').all() as {
-      id: number; username: string; password_hash: string; salt: string; created_at: string;
-    }[];
-    const seqRow = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'users'")
-      .get() as { seq: number } | undefined;
-
-    db.exec(`
-      CREATE TABLE users_email_compat (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT,
-        email TEXT NOT NULL DEFAULT '',
-        password_hash TEXT NOT NULL,
-        salt TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        UNIQUE(username)
-      )
-    `);
-
-    const insert = db.prepare('INSERT INTO users_email_compat (id, username, email, password_hash, salt, created_at) VALUES (?, ?, ?, ?, ?, ?)');
-    for (const row of existingRows) {
-      insert.run(row.id, row.username, row.username ? row.username.toLowerCase() : '', row.password_hash, row.salt, row.created_at);
-    }
-
-    // Drop sessions first (it references users with NO ACTION — dropping users
-    // while sessions rows exist would trigger a FK constraint error). The
-    // parked temp copy preserves the data so we can restore it below.
-    if (hasSessions) {
-      db.exec('DROP TABLE sessions');
-      droppedSessions = true;
-    }
-    db.exec('DROP TABLE users');
-    db.exec('ALTER TABLE users_email_compat RENAME TO users');
-
-    if (seqRow) {
-      const restored = db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'users' AND seq < ?")
-        .run(seqRow.seq, seqRow.seq);
-      if (restored.changes === 0
-        && !db.prepare("SELECT 1 FROM sqlite_sequence WHERE name = 'users'").get()) {
-        db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('users', ?)").run(seqRow.seq);
-      }
-    }
-  }
-
-  // Run when the on-disk shape is wrong, or when the users rebuild above left
-  // no sessions table at all (fresh baseline databases hit exactly that).
-  if (needsSessionsRebuild || droppedSessions) {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS sessions (
-        token_hash TEXT PRIMARY KEY,
-        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        expires_at_ms INTEGER NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      )
-    `);
-    if (hasSessions) {
-      // Check whether the parked copy has the old schema (id/token/expires_at)
-      // or the new one. The old-schema park happens when the users table
-      // rebuild dropped sessions above; the new-schema park happens when we
-      // arrive here without having dropped sessions.
-      const oldCols = (db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]);
-      if (oldCols.some(c => c.name === 'token') && !oldCols.some(c => c.name === 'token_hash')) {
-        // Sessions still have the legacy shape — park, drop, recreate, migrate.
-        db.exec('CREATE TEMP TABLE "_park_old_sessions" AS SELECT * FROM sessions');
-        db.exec('DROP TABLE sessions');
-        db.exec(`
-          CREATE TABLE sessions (
-            token_hash TEXT PRIMARY KEY,
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            expires_at_ms INTEGER NOT NULL,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-          )
-        `);
-        // Convert: token → sha256(token), expires_at (ISO) → expires_at_ms (epoch ms)
-        const parkRows = db.prepare('SELECT token, user_id, expires_at FROM "_park_old_sessions"').all() as { token: string; user_id: number; expires_at: string }[];
-        const ins = db.prepare('INSERT OR IGNORE INTO sessions (token_hash, user_id, expires_at_ms, created_at) VALUES (?, ?, ?, ?)');
-        for (const r of parkRows) {
-          const tokenHash = crypto.createHash('sha256').update(r.token).digest('hex');
-          const expiresAtMs = new Date(r.expires_at).getTime();
-          ins.run(tokenHash, r.user_id, expiresAtMs, new Date().toISOString());
-        }
-        db.exec('DROP TABLE "_park_old_sessions"');
-      } else {
-        // Sessions were dropped by the users rebuild; _park_sessions holds
-        // either the legacy or the current shape. Migrate explicitly when
-        // legacy; restore verbatim when already token_hash-shaped.
-        const parkedCols = (db.prepare('PRAGMA table_info("_park_sessions")').all() as { name: string }[]);
-        if (parkedCols.some(c => c.name === 'token')) {
-          // Legacy park: id/token/user_id/expires_at
-          const parkRows = db.prepare('SELECT token, user_id, expires_at FROM "_park_sessions"').all() as { token: string; user_id: number; expires_at: string }[];
-          const ins = db.prepare('INSERT OR IGNORE INTO sessions (token_hash, user_id, expires_at_ms, created_at) VALUES (?, ?, ?, ?)');
-          for (const r of parkRows) {
-            const tokenHash = crypto.createHash('sha256').update(r.token).digest('hex');
-            const expiresAtMs = new Date(r.expires_at).getTime();
-            ins.run(tokenHash, r.user_id, expiresAtMs, new Date().toISOString());
-          }
-        } else if (parkedCols.some(c => c.name === 'token_hash')) {
-          db.exec('INSERT OR IGNORE INTO sessions SELECT * FROM "_park_sessions"');
-        }
-        db.exec('DROP TABLE "_park_sessions"');
-      }
-    }
-  }
-}
-
-function ensureCol(db: DatabaseType, table: string, col: string, defn: string) {
-  const existing = db.prepare(`PRAGMA table_info('${table}')`).all() as { name: string }[];
-  if (!existing.some(c => c.name === col)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defn}`);
-  }
-}
-
-// Bring a pre-# migration media_models table (media_type, no priority/quota
-// key columns) in line with what catalog-sync and the media services expect.
-function ensureMediaModelsColumns(db: DatabaseType) {
-  const cols = new Set((db.prepare('PRAGMA table_info(media_models)').all() as { name: string }[]).map(c => c.name));
-  if (!cols.has('modality')) {
-    db.exec('ALTER TABLE media_models ADD COLUMN modality TEXT');
-    if (cols.has('media_type')) {
-      db.exec('UPDATE media_models SET modality = media_type');
-    }
-  }
-  if (!cols.has('priority')) db.exec('ALTER TABLE media_models ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
-  if (!cols.has('quota_label')) db.exec('ALTER TABLE media_models ADD COLUMN quota_label TEXT');
-  if (!cols.has('key_id')) db.exec('ALTER TABLE media_models ADD COLUMN key_id INTEGER');
-}
-
-// Same story for embedding_models: the pre-merge table only had
-// id/platform/model_id/display_name/dimensions/max_input/enabled, while the
-// embeddings service and catalog-sync read family/priority/quota_label/key_id
-// and the max input as `max_input_tokens`.
-function ensureEmbeddingModelsColumns(db: DatabaseType) {
-  const cols = new Set((db.prepare('PRAGMA table_info(embedding_models)').all() as { name: string }[]).map(c => c.name));
-  if (!cols.has('family')) db.exec('ALTER TABLE embedding_models ADD COLUMN family TEXT');
-  if (cols.has('max_input') && !cols.has('max_input_tokens')) {
-    db.exec('ALTER TABLE embedding_models ADD COLUMN max_input_tokens INTEGER');
-    db.exec('UPDATE embedding_models SET max_input_tokens = max_input');
-  } else if (!cols.has('max_input_tokens')) {
-    db.exec('ALTER TABLE embedding_models ADD COLUMN max_input_tokens INTEGER');
-  }
-  if (!cols.has('priority')) db.exec('ALTER TABLE embedding_models ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
-  if (!cols.has('quota_label')) db.exec("ALTER TABLE embedding_models ADD COLUMN quota_label TEXT NOT NULL DEFAULT ''");
-  if (!cols.has('key_id')) db.exec('ALTER TABLE embedding_models ADD COLUMN key_id INTEGER');
-  // Backfill legacy rows that never had a family assigned (pre-merge table had
-  // no family column at all). Derive one from the provider model id so the
-  // embeddings router and dashboard stay usable on migrated databases.
-  const unclassified = db.prepare("SELECT id, model_id FROM embedding_models WHERE family IS NULL OR family = ''")
-    .all() as { id: number; model_id: string }[];
-  if (unclassified.length > 0) {
-    const setFamily = db.prepare('UPDATE embedding_models SET family = ? WHERE id = ?');
-    for (const row of unclassified) {
-      setFamily.run((row.model_id.trim().split('/').pop() ?? row.model_id).toLowerCase(), row.id);
-    }
-  }
-}
-
-async function seedModelsFromModelsDev(db: DatabaseType) {
-  console.log('[DB] Fetching free models from models.dev...');
-  const allModels = await fetchModelsDev();
-  const freeModels = filterFreeModels(allModels);
-
-  if (freeModels.length === 0) {
-    console.warn('[DB] No free models found from models.dev');
     return;
   }
 
-  const insert = db.prepare(`
-    INSERT INTO models (
-      platform, model_id, display_name, intelligence_rank, speed_rank,
-      size_label, rpm_limit, rpd_limit, tpm_limit, tpd_limit,
-      monthly_token_budget, context_window, enabled, dev_managed
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
-  `);
-
-  const insertFallback = db.prepare(
-    'INSERT INTO fallback_config (model_db_id, priority, enabled) VALUES (?, ?, 1)'
-  );
-
-  const mapped = buildModelsDevEntries(freeModels);
-
-  // Sort by intelligence rank (lower = smarter) for fallback priority
-  mapped.sort((a, b) => a.intelligenceRank - b.intelligenceRank);
-
-  const insertMany = db.transaction(() => {
-    for (const m of mapped) {
-      insert.run(
-        m.platform,
-        m.modelId,
-        m.displayName,
-        m.intelligenceRank,
-        m.speedRank,
-        m.sizeLabel,
-        null, // rpm_limit - unknown from models.dev
-        null, // rpd_limit
-        null, // tpm_limit
-        null, // tpd_limit
-        '',   // monthly_token_budget
-        m.contextWindow
-      );
-    }
-  });
-  insertMany();
-
-  // Seed fallback config in intelligence rank order
-  const allDbModels = db
-    .prepare('SELECT id FROM models ORDER BY intelligence_rank ASC')
-    .all() as { id: number }[];
-
-  const insertFallbacks = db.transaction(() => {
-    for (let i = 0; i < allDbModels.length; i++) {
-      insertFallback.run(allDbModels[i].id, i + 1);
-    }
-  });
-  insertFallbacks();
-
-  console.log(`[DB] Seeded ${mapped.length} free models from models.dev`);
+  if (!restrictDirToOwner(dataDir)) {
+    console.warn(
+      `[db] could not restrict permissions on ${dataDir}; ` +
+      'the database and its WAL sidecars may be readable by other local accounts',
+    );
+  }
 }
 
-function ensureAdminUser(db: DatabaseType) {
-  const count = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
-  const exists = count.cnt > 0;
-
-  let password: string;
-  const envPassword = process.env.ADMIN_PASSWORD;
-
-  // Detect whether the users table uses `email` (new auth.ts schema) or
-  // `username` (legacy baseline). The column existence check is cheap and
-  // correct on both fresh installs and migrated databases.
-  const hasEmailCol = (db.prepare('PRAGMA table_info(users)').all() as { name: string }[])
-    .some(c => c.name === 'email');
-
-  // Repair installs created while the email-shape branch derived the hash
-  // with a discarded random salt: no password could ever verify against it,
-  // locking dashboard login and key-export reauth on those databases (#687).
-  // The plaintext still lives in settings.admin_password, so re-derive.
-  if (hasEmailCol && exists) {
-    const broken = db.prepare(
-      'SELECT id FROM users WHERE email = ? AND salt IS NULL LIMIT 1',
-    ).get('admin@example.com') as { id: number } | undefined;
-    if (broken) {
-      const storedPw = db.prepare("SELECT value FROM settings WHERE key = 'admin_password'")
-        .get() as { value?: string } | undefined;
-      if (storedPw?.value) {
-        const repairSalt = crypto.randomBytes(16).toString('hex');
-        const repairHash = crypto.pbkdf2Sync(storedPw.value, repairSalt, 100000, 64, 'sha512').toString('hex');
-        db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?')
-          .run(repairHash, repairSalt, broken.id);
-        console.log('\n  Repaired admin credentials (missing salt on legacy row):');
-      } else {
-        // No plaintext to recover from — mint a verifiable one so login
-        // works again instead of leaving an unmatchable hash in place.
-        password = `${crypto.randomBytes(4).toString('hex')}-${crypto.randomBytes(4).toString('hex')}`;
-        const repairSalt = crypto.randomBytes(16).toString('hex');
-        const repairHash = crypto.pbkdf2Sync(password, repairSalt, 100000, 64, 'sha512').toString('hex');
-        db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?')
-          .run(repairHash, repairSalt, broken.id);
-        db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_password', ?)").run(password);
-        console.log('\n  Admin password regenerated:');
-      }
-    }
+/** Restrict the DB and its WAL sidecars to the owner. The file holds encrypted
+ *  provider keys plus the dashboard password hash, so it must not be readable by
+ *  other local users. Best-effort: a filesystem that cannot express the
+ *  restriction must not stop startup — but it now says so instead of failing
+ *  silently, because a hardening step nobody can see failing is one nobody
+ *  notices is absent.
+ *
+ *  This pass only ever finds the main file on a clean start; the sidecars do not
+ *  exist yet. They are covered by the directory instead — see
+ *  shouldHardenDataDir. It still runs for both, because a directory this server
+ *  is not allowed to touch can still hold sidecars left behind by an unclean
+ *  shutdown, and because the main file predates the directory pass on any
+ *  install that upgraded into it. */
+function restrictDbFilePermissions(resolvedPath: string): void {
+  const failed = restrictAllToOwner(['', '-wal', '-shm'].map(suffix => `${resolvedPath}${suffix}`));
+  if (failed.length > 0) {
+    console.warn(
+      `[db] could not restrict database file permissions (${failed.length} of 3 targets); ` +
+      'the database may be readable by other local accounts',
+    );
   }
+}
 
-  if (!exists) {
-    password = envPassword || `${crypto.randomBytes(3).toString('hex')}-${crypto.randomBytes(3).toString('hex')}`;
-    if (hasEmailCol) {
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
-      db.prepare('INSERT INTO users (email, password_hash, salt) VALUES (?, ?, ?)').run('admin@example.com', hash, salt);
-    } else {
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
-      db.prepare('INSERT INTO users (username, password_hash, salt) VALUES (?, ?, ?)').run('admin', hash, salt);
-    }
-    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_password', ?)").run(password);
-    console.log(`\n  Admin user created:`);
-  } else if (envPassword) {
-    password = envPassword;
-    const stored = db.prepare("SELECT value FROM settings WHERE key = 'admin_password'").get() as { value: string } | undefined;
-    if (stored?.value !== envPassword) {
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
-      if (hasEmailCol) {
-        db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE email = ?').run(hash, salt, 'admin@example.com');
-      } else {
-        db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE username = ?').run(hash, salt, 'admin');
-      }
-      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_password', ?)").run(password);
-      console.log(`\n  Admin password set from ADMIN_PASSWORD env:`);
-    } else {
-      console.log(`\n  Admin credentials:`);
-    }
+export function initDb(
+  dbPath?: string,
+  opts?: { ensureDir?: boolean; factory?: DbFactory },
+): Db {
+  const db = connectDb(dbPath, opts);
+  // No tables yet means this is a brand-new install (#1870: no-key providers
+  // are switched on by default for new installs only).
+  const freshDatabase = !db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='migrations'").get();
+
+  if (process.env.NODE_ENV !== 'development') {
+    runMigrationsSync(db, 'up');
   } else {
-    const stored = db.prepare("SELECT value FROM settings WHERE key = 'admin_password'").get() as { value: string } | undefined;
-    if (stored?.value) {
-      password = stored.value;
-    } else {
-      password = `${crypto.randomBytes(4).toString('hex')}-${crypto.randomBytes(4).toString('hex')}-${crypto.randomBytes(4).toString('hex')}`;
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
-      if (hasEmailCol) {
-        db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE email = ?').run(hash, salt, 'admin@example.com');
-      } else {
-        db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE username = ?').run(hash, salt, 'admin');
-      }
-      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_password', ?)").run(password);
-      console.log(`\n  Admin password regenerated:`);
+    // In dev, verify the DB has been initialised. If not, give a clear error.
+    const ready = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='migrations'"
+    ).get();
+    if (!ready) {
+      console.error(
+        '\n  [dev] Database not initialised. Run:\n\n' +
+        '    npm run db:migration:up\n\n' +
+        '  Then restart the server.\n'
+      );
+      process.exit(1);
     }
   }
 
-  console.log(`  Username: admin`);
-  console.log(`  Password: ${password}`);
-  console.log(`  (set ADMIN_PASSWORD env var to use a custom password)\n`);
+  if (!isEncryptionKeyInitialized()) initEncryptionKey(db);
+  // Recorded once; later boots keep the first answer. Read by
+  // services/keyless-defaults.ts ('pending' = new install, not yet applied).
+  db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')
+    .run('keyless_defaults', freshDatabase ? 'pending' : 'skip');
+
+  keyStoreDecryptable = probeStoredSecrets(db);
+  if (keyStoreDecryptable === false) {
+    console.error(
+      '[crypto] The loaded encryption key cannot decrypt the provider keys in this database. ' +
+      'Every request will fail with "Unsupported state or unable to authenticate data" and nothing ' +
+      'will route until this is fixed. The database and the key file (.encryption-key next to it, ' +
+      'or ENCRYPTION_KEY) came from different installs — restore the key that belongs to this ' +
+      'database, then restart.',
+    );
+  }
+
+  return db;
 }
 
-function ensureUnifiedKey(db: DatabaseType) {
-  const existing = db.prepare("SELECT value FROM settings WHERE key = 'unified_api_key'").get() as { value: string } | undefined;
-  if (!existing) {
-    const key = `freellmapi-${crypto.randomBytes(24).toString('hex')}`;
-    db.prepare("INSERT INTO settings (key, value) VALUES ('unified_api_key', ?)").run(key);
-    console.log(`\n  Your unified API key: ${key}\n`);
-  }
+let keyStoreDecryptable: boolean | null = null;
+
+/**
+ * Result of the boot-time probe: true when the key opens stored secrets, false
+ * when it does not, null when the database holds no secret to check. Read by the
+ * health and status endpoints so a key mismatch is visible instead of surfacing
+ * as one failing provider after another.
+ */
+export function isKeyStoreDecryptable(): boolean | null {
+  return keyStoreDecryptable;
 }
 
 export function getUnifiedApiKey(): string {
@@ -1031,31 +265,17 @@ export function regenerateUnifiedKey(): string {
   return key;
 }
 
-export function getDefaultDbPath(): string {
-  return process.env.FREEAPI_DB_PATH?.trim() || DB_PATH;
-}
-
+// Generic key/value settings accessors (used by routing strategy, etc.).
 export function getSetting(key: string): string | undefined {
-  const row = getDb().prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined;
+  const db = getDb();
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
   return row?.value;
 }
 
 export function setSetting(key: string, value: string): void {
-  getDb().prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, value);
-}
-
-export function connectDb(dbPath?: string, opts?: { ensureDir?: boolean }): DatabaseType {
-  const resolvedPath = dbPath ?? getDefaultDbPath();
-  const isMemory = resolvedPath === ':memory:';
-  const ensureDir = opts?.ensureDir ?? true;
-  if (!isMemory && ensureDir) {
-    const dataDir = path.dirname(resolvedPath);
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
-  }
-  const d = new Database(resolvedPath);
-  if (!isMemory) d.exec('PRAGMA journal_mode = WAL');
-  d.exec('PRAGMA foreign_keys = ON');
-  return d;
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(key, value);
 }

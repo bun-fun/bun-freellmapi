@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { isRetryableError, isPaymentRequiredError, isModelNotFoundError, isModelAccessForbiddenError } from '../../routes/proxy.js';
 import { isProviderBadRequestError } from '../../lib/error-classify.js';
-import { cooldownDecisionForError } from '../../lib/fallback-loop.js';
+import { classifyAttemptError, cooldownDecisionForError } from '../../lib/fallback-loop.js';
 import { MODEL_FORBIDDEN_COOLDOWN_MS } from '../../services/ratelimit.js';
 
 describe('isModelAccessForbiddenError (403 model-not-on-tier, drives whole-model skip — issue #256)', () => {
@@ -210,6 +210,41 @@ describe('isRetryableError', () => {
       expect(isPaymentRequiredError(new Error('HuggingFace Router API error 402: Payment required'))).toBe(true);
       expect(isPaymentRequiredError(new Error('429 Too Many Requests'))).toBe(false);
       expect(isPaymentRequiredError(new Error('503 Service Unavailable'))).toBe(false);
+    });
+
+    // #1277 follow-up: the digits 402 inside a token count or id are not a
+    // status. The 402 bench takes the key off every model of the platform for
+    // a day, so these false positives emptied whole providers.
+    it('isPaymentRequiredError ignores 402 inside other numbers and under another status', () => {
+      for (const message of [
+        'groq API error 413: Request too large. Limit 30000, Requested 34026',
+        'openrouter API error 429: rate limit, 14023 tokens used',
+        'provider API error 500: upstream request id 8f402ab',
+        'ACLIDE API error 400: max_tokens 402 is below the minimum',
+        'timeout after 4.402s',
+      ]) {
+        expect(isPaymentRequiredError(new Error(message)), message).toBe(false);
+      }
+      expect(isPaymentRequiredError(Object.assign(new Error('Requested 402 tokens'), { status: 413 }))).toBe(false);
+    });
+
+    it('isPaymentRequiredError still catches every real out-of-credits shape', () => {
+      expect(isPaymentRequiredError(new Error('402 Payment Required'))).toBe(true);
+      expect(isPaymentRequiredError(new Error('upstream returned 402'))).toBe(true);
+      expect(isPaymentRequiredError(Object.assign(new Error('no credits left'), { status: 402 }))).toBe(true);
+      expect(isPaymentRequiredError(new Error('Pollinations API error 402: insufficient credit'))).toBe(true);
+      expect(isPaymentRequiredError(new Error('provider API error 429: insufficient balance (1008)'))).toBe(true);
+      expect(isPaymentRequiredError(new Error('openai API error 429: insufficient_quota'))).toBe(true);
+    });
+
+    it('isPaymentRequiredError catches an empty wallet sent under 429 or 403', () => {
+      const zhipu = Object.assign(new Error('Zhipu API error 429: 余额不足或无可用资源包,请充值。'), { status: 429 });
+      const agnes = Object.assign(new Error('Agnes AI API error 403: Insufficient user quota, remaining: $0.000000'), { status: 403 });
+      expect(isPaymentRequiredError(zhipu)).toBe(true);
+      expect(isPaymentRequiredError(agnes)).toBe(true);
+      // The credit bench must win over the rate-limit and model-gate readings.
+      expect(classifyAttemptError(zhipu)).toBe('out_of_credits');
+      expect(classifyAttemptError(agnes)).toBe('out_of_credits');
     });
   });
 

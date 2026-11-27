@@ -13,7 +13,7 @@
 // Ported from @Naster17's fork (Naster17/freellmapi-pro@4c43cf2a), trimmed to
 // what applies upstream: his inflight-slot TTL guards fork-only concurrency
 // machinery, and his SQLite ping/reconnect isn't needed for an in-process
-// better-sqlite3 handle (and would bypass connectDb's injected factory).
+// driver handle (and would bypass connectDb's injected factory).
 
 export interface WakeHooks {
   onWake: (event: WakeEvent) => void | Promise<void>;

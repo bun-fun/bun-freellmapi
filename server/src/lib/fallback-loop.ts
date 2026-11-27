@@ -1,4 +1,5 @@
 import { nextMonthResetAt } from '../services/key-budget.js';
+import { benchCloudflareAccount } from '../services/cloudflare-daily-quota.js';
 // One shared provider retry/fallback loop for every OpenAI-, Responses- and
 // Anthropic-shaped chat surface (routes/proxy.ts legacy /completions and
 // /chat/completions, routes/responses.ts, routes/anthropic.ts). Each surface
@@ -17,7 +18,7 @@ import { nextMonthResetAt } from '../services/key-budget.js';
 // the fire-and-forget key revalidation kicked off on an upstream 401 (below).
 
 import type { RouteResult } from '../services/router.js';
-import { recordRateLimitHit, recordModelFailure, recordSuccess, hasOtherUsableKey, routableKeyIdsForModel, formatResetEta } from '../services/router.js';
+import { recordRateLimitHit, recordModelFailure, recordSuccess, hasOtherUsableKey, routableKeyIdsForModel, formatResetEta, isProviderMomentAttributionEnabled } from '../services/router.js';
 import { safeHeaderValue } from './header-value.js';
 import {
   recordRequest,
@@ -29,6 +30,8 @@ import {
   getPaymentRequiredCooldownMs,
   getModelForbiddenCooldownMs,
   learnLimitFromError,
+  learnContextWindowFromError,
+  pacificMidnight,
   type CooldownDecision,
   type CooldownSource,
 } from '../services/ratelimit.js';
@@ -47,6 +50,7 @@ import {
   isProviderDegradedError,
   isProviderLevelError,
   isModelScopedOverloadError,
+  isProviderMomentFailure,
   isContextTooLargeError,
   isTimeoutErrorText,
   isStreamTruncatedError,
@@ -61,7 +65,9 @@ import { newBreaker, recordBreakerFailure } from './guardrails.js';
 import { getRequestTrace, newRequestTrace, runWithRequestTrace, type AttemptOutcome, type AttemptTraceRecord, type RequestTrace } from './attempt-trace.js';
 import { logRequest, persistRequestAttempts } from './request-log.js';
 import { withKeyProxy } from './proxy.js';
+import { runWithUpstreamWatch, type UpstreamStreamWatch } from './upstream-watch.js';
 import { getEndpointTimeBudgetMs } from './ttfb-budget.js';
+import { learnOutputCapFromError, learnedOutputCap } from './output-cap.js';
 
 // Every surface caps failover hops at the same number.
 export const FALLBACK_MAX_RETRIES = 20;
@@ -168,6 +174,14 @@ function benchKeyAcrossPlatform(
 // Precedence mirrors the response cache: the settings-table value wins when
 // present (runtime-tunable), then the env var, then the default.
 export const DEFAULT_FALLBACK_TIME_BUDGET_MS = 45_000;
+
+// #1642: streaming surfaces hold reasoning-only output uncommitted so a dead
+// attempt fails over invisibly, but the client hears nothing meanwhile and
+// idle-watchdog clients (Claude Code) hang up. Once an attempt has been
+// reasoning this long it has proven alive, so it commits (headers, status and
+// X-Routed-Via for THIS attempt) and keeps the stream audibly alive; a later
+// failure takes the surface's normal mid-stream error path.
+export const REASONING_HOLD_MAX_MS = 15_000;
 // Share of the wall-clock budget an aborted attempt must have been silent for
 // before the hedge abort counts as provider health rather than bad luck. An
 // attempt late in a ladder inherits only the scraps of the budget its
@@ -194,6 +208,52 @@ export function getFallbackTimeBudgetMs(): number {
   return DEFAULT_FALLBACK_TIME_BUDGET_MS;
 }
 
+// #1960: per-attempt silent window. A streaming upstream that answers with
+// SSE headers and then sends NOTHING was bounded only by the provider's
+// first-byte watchdog (max(chat timeout, 90s stall), #584), so one dead route
+// could eat the whole retry budget. A streaming attempt whose open upstream
+// stream sends no bytes at all within this window is aborted and treated as a
+// retryable stall (benched lightly, like any timeout); the loop then moves to
+// the next route while budget remains.
+//
+// Slow is not stalled, so the cap is deliberately narrow (lib/upstream-watch.ts):
+//  - it arms only when a real upstream SSE body opens, never for adapters that
+//    fake a stream from a blocking call, and never on non-streaming requests;
+//  - ANY body byte cancels it for the rest of the attempt: SSE keep-alive
+//    comments, role-only chunks and reasoning deltas all count, and it never
+//    applies between tokens;
+//  - a platform that declared a first-byte patience above the standard 60s
+//    chat timeout (NVIDIA NIM 180s prefill, CheapLLM, Radeon, custom relays,
+//    Cloudflare GLM, PROVIDER_TIMEOUT_<PLATFORM> raised) keeps its own
+//    watchdog and is never capped.
+// The 60s default equals that standard chat timeout, which #584 already treats
+// as "how slow may the first token be". Reasoning models mostly stream their
+// thinking (DeepSeek R1 hosts take 60-120s to the first ANSWER token but send
+// reasoning deltas within seconds, and those count); ones that think silently
+// (Gemini Pro without thought summaries) usually answer inside 60s. Same
+// precedence as the budget: setting → env → default; 0 disables.
+export const DEFAULT_ATTEMPT_SILENT_MS = 60_000;
+// Declared first-byte patience above this marks a platform as deliberately
+// slow; such attempts are exempt from the cap (see above).
+export const STANDARD_FIRST_BYTE_PATIENCE_MS = 60_000;
+export const ATTEMPT_SILENT_SETTING = 'fallback_attempt_silent_ms';
+
+export function getAttemptSilentMs(): number {
+  let stored: string | undefined;
+  try {
+    stored = getSetting(ATTEMPT_SILENT_SETTING);
+  } catch {
+    stored = undefined; // DB not ready — never throw on the proxy hot path
+  }
+  const candidates = [stored, process.env.FALLBACK_ATTEMPT_SILENT_MS];
+  for (const raw of candidates) {
+    if (raw === undefined || raw.trim() === '') continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return DEFAULT_ATTEMPT_SILENT_MS;
+}
+
 // Mutable per-request skip state threaded through the loop and mutated by
 // recordRetryableFailure / recordAuthFailure. skipKeys entries are
 // "platform:modelId:keyId"; skipModels holds model_db_ids ruled out for the
@@ -214,6 +274,10 @@ export interface FallbackState {
   // reading is the same request, not a smaller one.
   observedTotalTokens?: number;
   observedInputTokens?: number;
+  // The surface's own size estimate for this request (input + output reserve).
+  // Set right after newFallbackState(); lets a size rejection that names no
+  // window still teach the model's ceiling (#1717).
+  estimatedTotalTokens?: number;
   // The request carries `tools` (#1230). Set by the surface right after
   // newFallbackState(); lets the failure/success paths learn which models
   // reject tool calls in practice. Unset means "not a tool request".
@@ -258,6 +322,12 @@ export function msUntilNextUtcMidnight(now = Date.now()): number {
   return Math.max(next - now, 60_000);
 }
 
+/** Gemini daily quotas reset at midnight Pacific, including DST transitions.
+ * https://ai.google.dev/gemini-api/docs/rate-limits */
+export function msUntilNextPacificMidnight(now = Date.now()): number {
+  return Math.max(pacificMidnight(now, 1) - now, 60_000);
+}
+
 /**
  * The one true cooldown-duration selection after a retryable upstream failure:
  *   - 402 out-of-credits  → a full day (PAYMENT_REQUIRED_COOLDOWN_MS)
@@ -272,6 +342,8 @@ export function msUntilNextUtcMidnight(now = Date.now()): number {
  *     provider Retry-After wins over the midnight heuristic: rolling daily
  *     windows (Groq RPD "try again in 7m12s" with a Retry-After header) reset
  *     well before midnight, and the provider knows its own reset time best.
+ *     Gemini daily violations instead wait until midnight Pacific; a shorter
+ *     RetryInfo can refer to a simultaneous per-minute violation.
  *   - anything else → the transient/daily escalation ladder, honoring the
  *     provider's Retry-After as a floor (getCooldownDurationForLimit).
  */
@@ -289,7 +361,22 @@ export function cooldownForError(route: RouteResult, err: any): number {
  * getCooldownDecisionForLimit, which tags 'authoritative' only when an explicit
  * Retry-After actually determined the expiry.
  */
+export const APINEX_CHECKIN_URL = 'https://apinex.bond/';
+export const APINEX_CHECKIN_MESSAGE =
+  `APINex Free requires a daily website visit. Open ${APINEX_CHECKIN_URL} and sign in to claim the daily check-in. ` +
+  'FreeLLMAPI will retry after a short cooldown, or you can resume the APINex key in the Keys dashboard after visiting.';
+
+/** HTTP 402 on APINex Free can mean a missing website check-in, not empty credits. */
+export function isApinexCheckinRequired(platform: string, err: any): boolean {
+  return platform === 'apinex' && err?.status === 402 &&
+    /daily check-?in required/i.test(String(err?.message ?? ''));
+}
+
 export function cooldownDecisionForError(route: RouteResult, err: any): CooldownDecision {
+  // Account-wide check-in gate. Persist its provenance, keep the existing
+  // cross-model bench, but re-attempt on real client traffic after 15 minutes.
+  // Never clear a proven 402 merely because /balance validated the key.
+  if (isApinexCheckinRequired(route.platform, err)) return { durationMs: 15 * 60_000, source: 'checkin' };
   if (isPaymentRequiredError(err)) return { durationMs: getPaymentRequiredCooldownMs(), source: 'credit' };
   // Before the model-forbidden check: a suspended account is a 403 too, but
   // it is the KEY that is out, for as long as an empty balance would be — and
@@ -297,6 +384,11 @@ export function cooldownDecisionForError(route: RouteResult, err: any): Cooldown
   if (isAccountSuspendedError(err)) return { durationMs: getPaymentRequiredCooldownMs(), source: 'credit' };
   if (isModelAccessForbiddenError(err)) return { durationMs: getModelForbiddenCooldownMs(), source: 'tier' };
   if (isDailyQuotaExhaustedError(err)) {
+    if (route.platform === 'google') {
+      // RetryInfo can describe a simultaneous per-minute violation. It cannot
+      // reopen a daily allowance before the Pacific reset (#1339).
+      return { durationMs: Math.max(msUntilNextPacificMidnight(), err?.retryAfterMs ?? 0), source: 'authoritative' };
+    }
     return { durationMs: err?.retryAfterMs ?? msUntilNextUtcMidnight(), source: 'authoritative' };
   }
   return getCooldownDecisionForLimit(
@@ -417,6 +509,8 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
   // Context-too-large is MODEL-level too: a sibling key serves the same model
   // with the same context window (and, for Groq-style per-key TPM 413s, the
   // same tier ceiling), so it would reject the same request identically.
+  // A model-scoped overload also affects sibling keys: skip directly to a
+  // different model while keeping the rest of the provider available.
   if (isModelNotFoundError(err) || isModelAccessForbiddenError(err) || isContextTooLargeError(err) || isModelScopedOverloadError(err) || err?.skipModelForRequest === true) {
     state.skipModels.add(route.modelDbId);
   }
@@ -471,10 +565,15 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
   // failover hop per key. Key-scoped failures (auth/quota) stay on the
   // single-key path, and the per-key cooldown below is still the only thing
   // that outlives the request.
-  if (isProviderLevelError(err)) {
+  //
+  // Custom relays are exempt (#2023): every relay shares the one platform id
+  // 'custom' (#651), so one relay's 5xx/timeout must not rule out different
+  // endpoints for the rest of the request. Their failure isolation stays
+  // key-scoped (state.skipKeys and benchKey).
+  if (isProviderLevelError(err) && route.platform !== 'custom') {
     state.skipPlatforms.add(route.platform);
   }
-  // #1897: an adapter's own "cannot serve this" rejection (Gizmo asked for
+  // An adapter's own "cannot serve this" rejection (#1876: Gizmo asked for
   // tools or images, a catalog id outside an adapter's tested allow-list) is a
   // fact about the request or the model id, not the key's health. Skip the
   // model for this request only: no cooldown, so the same key keeps serving
@@ -483,9 +582,41 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
     state.skipModels.add(route.modelDbId);
     return false;
   }
+  // Too big for this model is a fact about the REQUEST, not the model's
+  // health: it still serves every smaller request. Skip it for this request
+  // (above) and learn the reported ceiling so the router sizes it out next
+  // time, but no cooldown and no penalty. Benching it let one oversized agent
+  // turn (Claude Code ships ~16k tokens of tool schemas) sink every small-TPM
+  // model it touched, so later ordinary requests found the pool rate limited.
+  if (isContextTooLargeError(err)) {
+    learnLimitFromError(route.modelDbId, err);
+    const refusedTokens = Math.max(state.estimatedTotalTokens ?? 0, state.observedTotalTokens ?? 0, state.observedInputTokens ?? 0);
+    learnContextWindowFromError(route.modelDbId, err, refusedTokens > 0 ? refusedTokens : undefined);
+    return false;
+  }
+  // A max_tokens above this model's output ceiling (Claude Code asks for
+  // 128000; Groq gpt-oss and Ollama Cloud's Nemotron stop at 65536) is the
+  // request's shape, not the model's health and not missing tool support, so
+  // it stays off the cooldown, penalty and tool-rejection books. A ceiling
+  // learned just now makes the same route usable again at once (the next
+  // attempt is clamped to it); one that was already applied and still got
+  // rejected rules the model out for this request.
+  const capBefore = learnedOutputCap(route.platform, route.modelId, route.endpointScope);
+  const ceiling = learnOutputCapFromError(route, err);
+  if (ceiling != null) {
+    if (capBefore == null || ceiling < capBefore) {
+      state.skipKeys.delete(`${route.platform}:${route.modelId}:${route.keyId}`);
+    } else {
+      state.skipModels.add(route.modelDbId);
+    }
+    return false;
+  }
   if (consumeSkipBenchExemption(route, err)) return true;
   const decision = cooldownDecisionForError(route, err);
   setCooldown(route.platform, route.modelId, route.keyId, decision.durationMs, decision.source);
+  // Workers AI's daily neurons pool is per ACCOUNT: bench every model on every
+  // token of the same account with this route's own duration and provenance.
+  if (route.platform === 'cloudflare') benchCloudflareAccount(route.apiKey, err, decision.durationMs, decision.source);
   // A truncated stream (200 + partial SSE, no [DONE]/finish_reason) on the
   // SAME route repeatedly is a sick edge, not bad luck — but a single one is
   // common enough on flaky free gateways that benching on first sight would
@@ -531,7 +662,9 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
   // be a different account, but with the budget already spent on this one
   // the next PROVIDER is the better hop.
   if (isAccountSuspendedError(err)) {
-    state.skipPlatforms.add(route.platform);
+    if (route.platform !== 'custom') {
+      state.skipPlatforms.add(route.platform);
+    }
     benchKeyAcrossPlatform(route, decision.durationMs, decision.source, state, 'reports the account suspended');
   } else if (isPaymentRequiredError(err)) {
     // A 402 is the ACCOUNT's balance, not one model's (#1239: one broke
@@ -540,13 +673,26 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
     // the key on every model of the platform for the credit window. Unlike a
     // suspension the platform itself stays in play: a sibling key is a
     // different wallet and may well have credits, so only THIS key is out.
-    benchKeyAcrossPlatform(route, decision.durationMs, decision.source, state, 'is out of credits (402)');
+    benchKeyAcrossPlatform(route, decision.durationMs, decision.source, state,
+      isApinexCheckinRequired(route.platform, err) ? 'requires daily website check-in' : 'is out of credits (402)');
   }
-  // Model-level failure benching: a model failing across keys (or repeatedly on
-  // one key) must sink out of routing instead of being re-picked every request.
-  noteModelFailure(route, now);
+  // #1347 (PR 1): a provider-moment failure (429 / 5xx / timeout / transport)
+  // is the provider's bad minute, not model evidence. When attribution is
+  // enabled it still steers the key via the cooldown above, but leaves the
+  // model's books (failure window, penalties) untouched — so one slow minute
+  // stops sinking a healthy model out of routing.
+  // APINex check-in is a key/account eligibility gate, not a sick model.
+  // Do not sink model reliability or rank merely because nobody visited the site.
+  const providerMoment = isApinexCheckinRequired(route.platform, err) ||
+    (isProviderMomentAttributionEnabled() && isProviderMomentFailure(err));
+  if (!providerMoment) {
+    // Model-level failure benching: a model failing across keys (or repeatedly
+    // on one key) must sink out of routing instead of being re-picked every
+    // request.
+    noteModelFailure(route, now);
+  }
   // Model-level penalty only when no sibling key can still serve (#454).
-  if (!hasOtherUsableKey(route.modelDbId, route.keyId, state.skipKeys)) {
+  if (!providerMoment && !hasOtherUsableKey(route.modelDbId, route.keyId, state.skipKeys)) {
     // Hard limit signals (429/402) carry the heavier demotion; ordinary
     // upstream failures (5xx/timeout/empty stream) get a lighter one so the
     // model sinks gradually instead of being banished on a single blip.
@@ -916,6 +1062,14 @@ export function exhaustedRetryError(lastError: any, maxRetries?: number, ctx?: E
   const everyAttempt = (cls: AttemptErrorClass | ReadonlySet<AttemptErrorClass>): boolean =>
     attempts.length > 0 && attempts.every(a => (cls instanceof Set ? cls.has(a.errorClass) : a.errorClass === cls));
 
+  if (isApinexCheckinRequired('apinex', lastError) &&
+      attempts.length > 0 && attempts.every(a => a.platform === 'apinex' && a.errorClass === 'out_of_credits')) {
+    return {
+      kind: 'rate_limit', status: 429, type: 'rate_limit_error', code: 'provider_checkin_required',
+      message: `${APINEX_CHECKIN_MESSAGE}${budgetNote}${trail}`,
+    };
+  }
+
   if (everyAttempt('auth')) {
     return {
       kind: 'auth',
@@ -1094,6 +1248,18 @@ export function routingExhaustionBody(routeErr: any): ExhaustionBody {
   const message: string = routeErr?.message ?? 'No model available to route this request';
   const classes = diag.map(classifyRoutingDiagLine);
 
+  // Only an all-APINex check-in bench may receive this actionable code.
+  // Mixed routes (including real RPM limits) keep the normal exhaustion verdict.
+  if (diag.length > 0 && diag.every(line =>
+    /^apinex\//i.test(line) && /checkin-required:\d+/.test(line) &&
+    !/\b(?:cooldown|provider-minute-cap|rpm\/rpd-limit|tpm\/tpd-limit):\d+/.test(line)
+  )) {
+    return {
+      kind: 'rate_limit', status: 429, type: 'rate_limit_error', code: 'provider_checkin_required',
+      message: APINEX_CHECKIN_MESSAGE,
+    };
+  }
+
   if (diag.length === 0 || classes.every(c => c === 'config')) {
     return {
       kind: 'unavailable',
@@ -1228,7 +1394,21 @@ export interface FallbackHooks {
   // newHedgeAbortError(); the loop renders timedOut exhaustion, and benches the
   // model+key only when that attempt ate the whole budget by itself (see the
   // isHedgeAbortError branch below). Absent = pre-v2 behavior.
+  //
+  // The surface MUST abort only the CURRENT attempt's signal and hand the next
+  // attempt a fresh one (replace its controller after aborting), because a
+  // silent-window abort (see `streaming` below) fails over to another attempt.
   abortInFlight?: () => void;
+  // True for a streaming request. Enables the per-attempt silent-window cap
+  // (getAttemptSilentMs, #1960): dispatch runs under an upstream stream watch
+  // (lib/upstream-watch.ts), and an attempt whose opened upstream stream sends
+  // no bytes within the window is aborted and counted as an ordinary retryable
+  // stall, so the loop fails over while budget remains. Non-streaming requests
+  // never get the cap.
+  streaming?: boolean;
+  // Per-attempt silent-window override, mostly for tests. Defaults to
+  // getAttemptSilentMs() (setting → env → 60s; 0 disables).
+  attemptSilentMs?: number;
   // Skip state; recordRetryableFailure / recordAuthFailure (called by the loop)
   // mutate it, and the surface's route() reads it to exclude failed keys/models.
   state: FallbackState;
@@ -1311,6 +1491,10 @@ export async function runFallbackLoop(hooks: FallbackHooks): Promise<void> {
 async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace): Promise<void> {
   const maxRetries = hooks.maxRetries ?? FALLBACK_MAX_RETRIES;
   const baseBudgetMs = hooks.timeBudgetMs ?? getFallbackTimeBudgetMs();
+  // #1960 silent-window cap: streaming surfaces that can abort an attempt.
+  const attemptSilentMs = hooks.streaming && hooks.abortInFlight
+    ? Math.max(0, hooks.attemptSilentMs ?? getAttemptSilentMs())
+    : 0;
   const startedAt = Date.now();
   const attempts: AttemptRecord[] = hooks.attemptLog ?? [];
   const keyOrdinals = new Map<string, number>();
@@ -1382,6 +1566,11 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
     }
 
     let hedgeTimer: NodeJS.Timeout | undefined;
+    let silentTimer: NodeJS.Timeout | undefined;
+    let silentCapFired = false;
+    // Once settled (activity, commit, budget abort) the cap never re-arms for
+    // this attempt; it arms at most once, on the first opened upstream stream.
+    let silentSettled = false;
     try {
     // Select the endpoint before checking the budget: a slow endpoint may
     // still have time even after the base budget has expired. Recompute from
@@ -1438,21 +1627,67 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
     // because past that point cancelling would truncate a healthy response and
     // buy nothing: a committed stream can no longer fail over anyway. Slow is
     // not the same as stalled, and only stalled is worth killing.
+    const settleSilentCap = () => {
+      silentSettled = true;
+      if (silentTimer) {
+        clearTimeout(silentTimer);
+        silentTimer = undefined;
+      }
+    };
     const disarmHedge = () => {
       if (hedgeTimer) {
         clearTimeout(hedgeTimer);
         hedgeTimer = undefined;
       }
+      settleSilentCap();
     };
     if (attempt > 1 && budgetMs > 0 && hooks.abortInFlight) {
       const remaining = budgetMs - (Date.now() - startedAt);
       if (remaining > 0) {
         hedgeTimer = setTimeout(() => {
+          hedgeTimer = undefined;
+          settleSilentCap(); // one abort per attempt
           console.log(`[FallbackLoop] retry time budget (${budgetMs}ms) expired with no first byte on ${route.platform}/${route.modelId} — aborting stalled upstream`);
           hooks.abortInFlight?.();
         }, remaining);
       }
     }
+    // #1960: a streaming attempt also gets the per-attempt silent-window cap
+    // (EVERY attempt, including the #751-exempt first two: a stall there burns
+    // the budget just the same). It arms when the provider reports an opened
+    // upstream stream and is cancelled by the first body byte of any kind, by
+    // commit (disarmHedge) or by the budget hedge. `silentCapFired` tells the
+    // catch below that this attempt stalled on its own, so it fails over
+    // instead of rendering exhaustion. When the budget timer would fire first,
+    // it wins (cap skipped) and behaves as before.
+    const upstreamWatch: UpstreamStreamWatch | undefined = attemptSilentMs > 0 ? {
+      opened: (patienceMs: number) => {
+        if (silentSettled || silentTimer) return;
+        // A platform that declared a longer first-byte patience (or none at
+        // all: 0 = unbounded) keeps its own watchdog.
+        if (patienceMs <= 0 || patienceMs > STANDARD_FIRST_BYTE_PATIENCE_MS) {
+          silentSettled = true;
+          return;
+        }
+        const remaining = hedgeTimer ? budgetMs - (Date.now() - startedAt) : Infinity;
+        if (attemptSilentMs >= remaining) {
+          silentSettled = true;
+          return;
+        }
+        silentTimer = setTimeout(() => {
+          silentTimer = undefined;
+          silentSettled = true;
+          if (hedgeTimer) {
+            clearTimeout(hedgeTimer);
+            hedgeTimer = undefined;
+          }
+          silentCapFired = true;
+          console.log(`[FallbackLoop] no upstream bytes from ${route.platform}/${route.modelId} within the ${attemptSilentMs}ms attempt silent window — aborting stalled upstream and failing over`);
+          hooks.abortInFlight?.();
+        }, attemptSilentMs);
+      },
+      activity: settleSilentCap,
+    } : undefined;
     let outcome: DispatchOutcome;
     try {
       // #590 (per-key proxy): if THIS key carries its own proxy URL, route the
@@ -1460,7 +1695,7 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
       // otherwise the global proxy / direct path applies as before. The URL
       // arrives already decrypted on the route (services/router.ts), so an
       // attempt costs nothing extra — no query, no decrypt.
-      outcome = await withKeyProxy(route.proxyUrl, () => hooks.dispatch(route, attempt, { disarmHedge }));
+      outcome = await withKeyProxy(route.proxyUrl, () => runWithUpstreamWatch(upstreamWatch, () => hooks.dispatch(route, attempt, { disarmHedge })));
     } catch (err: any) {
       // Client-caused abort: the composed fetch signal fired because OUR
       // client hung up mid-attempt (see newClientAbortError). Not a
@@ -1500,6 +1735,25 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
       // rate-limit signal, so cooldownDecisionForError keeps it light) plus the
       // gradual model-level sink, both of which decay on their own if the route
       // recovers.
+      // #1960: the per-attempt silent-window cap fired (not the budget). This
+      // route stalled on its own — it is an ordinary retryable failure: log
+      // it, bench it lightly (a timeout, not a rate-limit signal), and move on
+      // to the next route. The loop-top budget check still decides whether a
+      // further attempt may start, so an exhausted budget renders the same
+      // timedOut exhaustion as before.
+      if (isHedgeAbortError(err) && silentCapFired) {
+        const stallErr = Object.assign(
+          new Error(`upstream stalled: no bytes from ${route.platform}/${route.modelId} within ${attemptSilentMs}ms of the stream opening (attempt silent-window timeout)`),
+          { status: 504 },
+        );
+        hooks.logFailure(route, stallErr, attempt);
+        recordRetryableFailure(route, stallErr, hooks.state);
+        attempts.push({ platform: route.platform, modelId: route.modelId, keyOrdinal: keyOrdinal(route), errorClass: 'timeout' });
+        traceAttempt('timeout', stallErr);
+        lastError = stallErr;
+        if (stopIfBreakerTripped()) return;
+        continue;
+      }
       if (isHedgeAbortError(err)) {
         const elapsedMs = Date.now() - startedAt;
         const attemptElapsedMs = Date.now() - attemptStartedAt;
@@ -1530,6 +1784,25 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
       }
       if (isRetryableError(err)) {
         const exempt = recordRetryableFailure(route, err, hooks.state);
+        // An in-band provider error that arrives only after the attempt has
+        // silently consumed most of the operator's whole budget (#1218 Gap 3:
+        // nvidia ran 140.7s before surfacing "Service temporarily overloaded",
+        // leaving scraps for the next hop) behaved like a stall for its entire
+        // window — the hedge-abort bench would have fired had the abort landed
+        // first. Give the late error the same treatment the hedge abort gets:
+        // bench the route so the ladder's next hop keeps a usable budget,
+        // instead of re-stalling on this route every request. Errors that
+        // arrive EARLY (the common Groq tool_use_failed shape) stay unbenced —
+        // a fast verdict costs the ladder nothing.
+        const errStr = err?.message ?? '';
+        if (
+          budgetMs > 0
+          && typeof errStr === 'string' && errStr.includes('in-band provider error')
+          && Date.now() - attemptStartedAt >= budgetMs * HEDGE_BENCH_MIN_SILENT_FRACTION
+        ) {
+          setCooldown(route.platform, route.modelId, route.keyId, TRUNCATION_BENCH_MS, 'heuristic');
+          console.warn(`[FallbackLoop] ${route.platform}/${route.modelId}: in-band provider error after ${((Date.now() - attemptStartedAt) / 1000).toFixed(1)}s silent — benching the route ${Math.round(TRUNCATION_BENCH_MS / 1000)}s (#1218 Gap 3)`);
+        }
         const errorClass = classifyAttemptError(err);
         attempts.push({ platform: route.platform, modelId: route.modelId, keyOrdinal: keyOrdinal(route), errorClass });
         traceAttempt(errorClass, err);
@@ -1574,6 +1847,7 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
     return;
     } finally {
       if (hedgeTimer) clearTimeout(hedgeTimer);
+      if (silentTimer) clearTimeout(silentTimer);
       route.release?.();
     }
   }

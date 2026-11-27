@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'vitest';
 import { up as runLegacyBaseline } from '../../../db/migrations/20260101_000000_legacy_baseline.js';
 import { down, up } from '../../../db/migrations/20260726_000003_model_source_provenance.js';

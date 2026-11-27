@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'vitest';
 import { connectDb } from '../../../db/index.js';
 import { getMigrationStatuses, runMigrations } from '../../../db/migrate/runner.js';
@@ -39,8 +39,26 @@ const ANALYTICS_LATENCY_PERCENTILE_INDEX_FILENAME = '20260902_000001_analytics_l
 const MCP_ENABLED_DEFAULT_FILENAME = '20260903_000001_mcp_enabled_default.ts';
 const RESPONSE_CACHE_FILENAME = '20260903_000002_response_cache.ts';
 const KEY_MONTHLY_BUDGET_FILENAME = '20260904_000001_key_monthly_budget.ts';
+const REQUEST_MODEL_ATTRIBUTION_FILENAME = '20260913_000001_request_model_attribution.ts';
 const KEY_MONTHLY_USAGE_FILENAME = '20260914_000001_key_monthly_usage.ts';
 const QUOTA_SNAPSHOT_FRESHNESS_FILENAME = '20260915_000001_quota_snapshot_freshness.ts';
+const CUSTOM_ENDPOINT_GROUP_LABEL_FILENAME = '20260930_000001_custom_endpoint_group_label.ts';
+const MODEL_PROBE_STATUS_FILENAME = '20261007_000001_model_probe_status.ts';
+const SEARCH_ENGINES_FILENAME = '20261013_000001_search_engines.ts';
+const DECISION_REQUESTS_FILENAME = '20261016_000001_decision_requests.ts';
+const LLMTR_REENABLE_KEYS_FILENAME = '20261017_000001_llmtr_reenable_keys.ts';
+const REMOVE_GITHUB_PROVIDER_FILENAME = '20261017_000002_remove_github_provider.ts';
+const REQUEST_FAILURE_ATTRIBUTION_FILENAME = '20261017_233153_request_failure_attribution.ts';
+const REMOVE_AURAY_PROVIDER_FILENAME = '20261019_000001_remove_auray_provider.ts';
+const KEY_LAST_HEALTHY_AT_FILENAME = '20261020_000001_key_last_healthy_at.ts';
+const CLOUDFLARE_NEURON_USAGE_FILENAME = '20261104_000001_cloudflare_neuron_usage.ts';
+const KEY_VERIFICATION_BASIS_FILENAME = '20261105_000001_key_verification_basis.ts';
+const MODEL_MONTHLY_USAGE_FILENAME = '20261111_000001_model_monthly_usage.ts';
+const PROFILE_ROUTING_STRATEGY_FILENAME = '20261111_000002_profile_routing_strategy.ts';
+const EMBEDDING_RATE_LIMITS_FILENAME = '20261117_000001_embedding_rate_limits.ts';
+const CUSTOM_EMBEDDING_INPUT_TYPE_FILENAME = '20261117_000002_custom_embedding_input_type.ts';
+const EMBEDDING_SOURCE_PROVENANCE_FILENAME = '20261118_000001_embedding_source_provenance.ts';
+const OIDC_IDENTITIES_FILENAME = '20261124_000001_oidc_identities.ts';
 
 interface SchemaRow {
   type: string;
@@ -126,8 +144,27 @@ describe('migration round trip', () => {
         MCP_ENABLED_DEFAULT_FILENAME,
         RESPONSE_CACHE_FILENAME,
         KEY_MONTHLY_BUDGET_FILENAME,
+        REQUEST_MODEL_ATTRIBUTION_FILENAME,
         KEY_MONTHLY_USAGE_FILENAME,
         QUOTA_SNAPSHOT_FRESHNESS_FILENAME,
+        CUSTOM_ENDPOINT_GROUP_LABEL_FILENAME,
+        MODEL_PROBE_STATUS_FILENAME,
+        SEARCH_ENGINES_FILENAME,
+        DECISION_REQUESTS_FILENAME,
+        LLMTR_REENABLE_KEYS_FILENAME,
+        REMOVE_GITHUB_PROVIDER_FILENAME,
+        REQUEST_FAILURE_ATTRIBUTION_FILENAME,
+        REMOVE_AURAY_PROVIDER_FILENAME,
+        KEY_LAST_HEALTHY_AT_FILENAME,
+        '20261028_000001_custom_media_endpoint_identity.ts',
+        CLOUDFLARE_NEURON_USAGE_FILENAME,
+        KEY_VERIFICATION_BASIS_FILENAME,
+        MODEL_MONTHLY_USAGE_FILENAME,
+        PROFILE_ROUTING_STRATEGY_FILENAME,
+        EMBEDDING_RATE_LIMITS_FILENAME,
+        CUSTOM_EMBEDDING_INPUT_TYPE_FILENAME,
+        EMBEDDING_SOURCE_PROVENANCE_FILENAME,
+        OIDC_IDENTITIES_FILENAME,
       ]);
     } finally {
       db.close();

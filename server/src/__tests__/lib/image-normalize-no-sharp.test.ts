@@ -3,8 +3,8 @@ import type { ChatMessage } from '@freellmapi/shared/types.js';
 
 // sharp is a NATIVE module. It is loaded with a dynamic import precisely so a
 // missing or mismatched prebuilt libvips cannot take the gateway down at
-// import time — the desktop build only electron-rebuilds better-sqlite3, and
-// slim/musl containers routinely ship without the matching binary. This is the
+// import time — slim/musl containers routinely ship without the matching
+// binary. This is the
 // degraded path: images must ride through untouched and the request must still
 // be served.
 //

@@ -23,12 +23,15 @@ export interface FallbackEntry {
   // Parsed token count from the server (single source of truth — see
   // server/src/lib/budget.ts). Optional only because the dev mock omits it.
   monthlyTokenBudgetTokens?: number
+  // True when the server derived the budget from tpdLimit × 30 because the
+  // label carries no token figure (#2030); show the number, not the label.
+  monthlyTokenBudgetDerived?: boolean
   // Max context length in tokens (catalog value), or null when unrecorded.
   // Drives the catalog context-window filter on the Models page.
   contextWindow?: number | null
   supportsVision: boolean
   supportsTools: boolean
-  source?: 'catalog' | 'custom'
+  source?: 'catalog' | 'custom' | 'discovered'
   keyId?: number | null
   keyLabel?: string | null
   // Which custom endpoint this row belongs to (its base URL), and the model id
@@ -56,7 +59,22 @@ export interface FallbackEntry {
   groupLabel?: string
 }
 
-export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'fastest' | 'reliable' | 'custom'
+export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'fastest' | 'reliable' | 'custom' | 'decision'
+
+/** The 'decision' strategy's settings and since-restart picks (#1354): a
+ *  decision model picks one of four presets per request, Balanced when unsure. */
+export interface DecisionRoutingStatus {
+  model: string
+  minProbability: number
+  /** False when no decision model has a usable key: every request routes as Balanced. */
+  ready: boolean
+  /** Whether any decision model is turned on for the setup guide to point at. */
+  hasModels: boolean
+  /** Providers whose key would make Decision routing ready, in priority order. */
+  keyPlatforms: string[]
+  counts: { smartest: number; fastest: number; balanced: number; reliable: number }
+  fallbacks: Partial<Record<'low_confidence' | 'timeout' | 'unavailable' | 'error', number>>
+}
 
 // How the gateway picks between several keys of ONE platform, once a model has
 // been chosen (#919). Separate from RoutingStrategy, which ranks models: the
@@ -64,6 +82,12 @@ export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'fastest' |
 export type KeySelectionStrategy = 'auto' | 'least-remaining'
 
 export type RoutingWeights = { reliability: number; speed: number; intelligence: number }
+
+/** Presets the peak-hours adjustment (#760) leaves alone: they already sit at
+ *  the two ends of the speed↔reliability axis, so reweighting them would make
+ *  one preset behave like another the user could have picked. Kept in sync with
+ *  PEAK_EXEMPT_STRATEGIES in server/src/services/scoring.ts. */
+export const PEAK_EXEMPT_STRATEGIES: RoutingStrategy[] = ['fastest', 'reliable']
 
 export interface RoutingScore {
   modelDbId: number
@@ -76,45 +100,32 @@ export interface RoutingScore {
   totalRequests: number
 }
 
-// Peak-hours routing (#760): in the configured time window, part of a mixed
-// preset's speed weight is shifted onto reliability so a loaded network prefers
-// the dependable provider over the fastest one. `fastest`/`reliable` are exempt
-// because they already sit at one end of that axis.
-export interface PeakHoursConfig {
-  enabled: boolean
-  /** Window start hour, inclusive, 0–23. */
-  startHour: number
-  /** Window end hour, exclusive, 0–23. May be < startHour (window spans midnight). */
-  endHour: number
-  /** IANA timezone name the hours are interpreted in. */
-  timezone: string
-}
-
-/** Strategies the peak adjustment leaves untouched (#760). */
-export const PEAK_EXEMPT_STRATEGIES: readonly RoutingStrategy[] = ['fastest', 'reliable']
-
-/** Whether this strategy opts out of the peak adjustment. */
-export function isPeakExemptStrategy(strategy: RoutingStrategy): boolean {
-  return PEAK_EXEMPT_STRATEGIES.includes(strategy)
-}
-
 export interface RoutingData {
   strategy: RoutingStrategy
+  /** Optional so an older server (no decision routing) still renders. */
+  decision?: DecisionRoutingStatus
   weights: RoutingWeights | null
   customWeights: RoutingWeights
   /** Exploration toggle: when on, unmeasured models get a guaranteed chance to
    *  be tried so they build reliability/speed data (#685 follow-up). Required:
    *  the server always sends it, and the checkbox renders straight from it. */
   exploreEnabled: boolean
+  /** Peak-hours adjustment (#760): opt-in, off by default. `peakAdjusted` says
+   *  whether `weights` above is the raw preset or a peak-hours variant of it —
+   *  the weight summary is labelled from that flag so the numbers never change
+   *  under the operator without an explanation. */
+  peakHoursAdjust: boolean
+  peakStartHour: number
+  peakEndHour: number
+  /** IANA timezone the peak window is read in (default 'UTC'). */
+  peakTimezone: string
+  peakAdjusted: boolean
   /** Key-selection policy (#919). Required for the same reason as
    *  exploreEnabled: the picker renders straight from GET /routing. */
   keySelectionStrategy: KeySelectionStrategy
-  /** Whether the weight summary shown above reflects a live peak-hour
-   *  adjustment rather than the base preset vector (#760). */
-  peakAdjusted: boolean
-  /** Peak-hours config. Required like the fields above: the controls render
-   *  straight from GET /routing. */
-  peakHours: PeakHoursConfig
+  /** Ceiling on the router's own cooldown guesses in ms (#952); null = no cap
+   *  (ladder tops out at 24h, 402/403 bench a day). */
+  cooldownCeilingMs: number | null
   scores: (RoutingScore & { platform: string; modelId: string; displayName: string; enabled: boolean })[]
 }
 
@@ -124,14 +135,16 @@ export type Row = FallbackEntry & Partial<RoutingScore>
 export interface TokenUsageData {
   totalBudget: number
   totalUsed: number
-  models: { displayName: string; platform: string; modelId?: string; budget: number; used?: number }[]
+  /** Served smartest-first (intelligenceRank 1 = smartest); the bar and its
+   *  legend keep that order. */
+  models: { modelDbId?: number; displayName: string; platform: string; modelId?: string; intelligenceRank?: number; budget: number; used?: number }[]
 }
 
 // Custom endpoints all share the generic 'custom' platform id, so show the
 // user's key label ("Ollama box") instead so the models list names the actual
 // provider. Falls back to the platform for catalog models (and unlabeled custom
 // keys, whose label defaults to "Custom"). (#469)
-export function providerLabel(row: { platform: string; source?: 'catalog' | 'custom'; keyLabel?: string | null }): string {
+export function providerLabel(row: { platform: string; source?: 'catalog' | 'custom' | 'discovered'; keyLabel?: string | null }): string {
   if (row.source === 'custom' && row.keyLabel && row.keyLabel.trim()) return row.keyLabel
   return row.platform
 }
@@ -152,7 +165,7 @@ export function endpointShortLabel(scope: string): string {
  * so there is nothing new to notice until a real collision exists.
  */
 export function memberProviderLabel<T extends {
-  platform: string; modelId: string; source?: 'catalog' | 'custom'
+  platform: string; modelId: string; source?: 'catalog' | 'custom' | 'discovered'
   keyLabel?: string | null; endpointScope?: string | null
 }>(row: T, siblings: readonly T[]): string {
   const base = providerLabel(row)
@@ -171,7 +184,7 @@ export function memberProviderLabel<T extends {
  * when it is needed (#651).
  */
 function hasEndpointCollision<T extends {
-  platform: string; modelId: string; source?: 'catalog' | 'custom'; endpointScope?: string | null
+  platform: string; modelId: string; source?: 'catalog' | 'custom' | 'discovered'; endpointScope?: string | null
 }>(row: T, siblings: readonly T[]): boolean {
   if (row.source !== 'custom' || !row.endpointScope) return false
   const endpoints = new Set(siblings
@@ -189,7 +202,7 @@ function hasEndpointCollision<T extends {
  * single-endpoint install, which is exactly what #651 must not do.
  */
 export function memberEndpointTitle<T extends {
-  platform: string; modelId: string; source?: 'catalog' | 'custom'
+  platform: string; modelId: string; source?: 'catalog' | 'custom' | 'discovered'
   keyLabel?: string | null; endpointScope?: string | null
 }>(row: T, siblings: readonly T[]): string | undefined {
   if (memberProviderLabel(row, siblings) === providerLabel(row)) return undefined
@@ -202,7 +215,7 @@ export function memberEndpointTitle<T extends {
  * the endpoint-qualified id the server computed names one of them.
  */
 export function providerPinId<T extends {
-  platform: string; modelId: string; source?: 'catalog' | 'custom'
+  platform: string; modelId: string; source?: 'catalog' | 'custom' | 'discovered'
   endpointScope?: string | null; qualifiedModelId?: string | null
 }>(row: T, siblings: readonly T[]): string {
   if (!row.qualifiedModelId) return row.modelId
@@ -409,7 +422,48 @@ export const platformColors: Record<string, string> = {
   google:      '#4285f4',
   groq:        '#f55036',
   cerebras:    '#8b5cf6',
+  sail:        '#0ea5e9',
+  aclide:      '#6366f1',
+  speka:       '#0d9488',
+  kenari:      '#d97706',
+  kiosapi:     '#15803d',
+  typhoon:     '#e11d48',
+  plugsky:     '#0284c7',
+  inferbase:   '#2563eb',
+  simplellm:   '#0d9488',
+  llmtr:       '#0f766e',
+  gizmo:       '#7c3aed',
+  blockrun:    '#2563eb',
+  moondream:   '#6d5dfc',
+  jamai:       '#24a19c',
+  nabh:        '#0ea5e9',
+  zro:         '#4f46e5',
+  novai:       '#8b5cf6',
+  varosity:    '#a855f7',
+  speechflow:  '#2563eb',
+  meldport:    '#256381',
+  rime:        '#e96847',
+  typecast:    '#6b46c1',
+  cartesia:    '#1c6b4a',
+  silvr:       '#64748b',
+  freetts:     '#6366f1',
+  freeinference: '#a51c30',
+  freemodel:   '#16a34a',
+  electronhub: '#6366f1',
+  experiential: '#14b8a6',
+  router9:      '#8b5cf6',
+  septor:       '#0891b2',
+  clod:         '#16a34a',
+  speechify:    '#7c3aed',
+  freeai:       '#16a34a',
+  blaze:        '#f97316',
+  lucidity:     '#6366f1',
+  airforce:     '#0ea5e9',
+  dreamprompting: '#db2777',
+  waterfall:    '#0d9488',
+  logfare:      '#ca8a04',
   bai:         '#111827',
+  radeon:      '#ed1c24',
   nvidia:      '#76b900',
   mistral:     '#f59e0b',
   openrouter:  '#ec4899',
@@ -431,13 +485,35 @@ export const platformColors: Record<string, string> = {
   nara:         '#2563eb',
   sealion:     '#0ea5e9',
   orcarouter:  '#f97316',
+  unorouter:   '#ec4899',
+  xkiro:       '#a855f7',
   anyapi:      '#0891b2',
+  powertokens: '#7c3aed',
+  puter:       '#496bcb',
+  cheapllm:    '#c8102e',
+  llmkiwi:     '#7cb518',
+  tokenreply:  '#5b5bd6',
   modelscope:  '#624aff',
   aihorde:     '#dc2626',
   qianfan:     '#2932e1',
   volcengine:  '#00b8d9',
   longcat:     '#ffd100',
   xfyun:       '#1f6fd0',
+  // Web search providers (#1174).
+  tavily:      '#f97316',
+  exa:         '#2563eb',
+  firecrawl:   '#ef4444',
+  linkup:      '#10b981',
+  parallel:    '#0ea5e9',
+  serpsearch:  '#2563eb',
+  keenable:    '#7c3aed',
+  brave:       '#fb542b',
+  outcrawl:    '#0d9488',
+  tinyfish:    '#f97316',
+  beatapi:     '#8b5cf6',
+  apinex:      '#06b6d4',
+  onomeo:      '#f97316',
+  iteracompute:'#f59e0b',
 }
 
 // ── Grouped (unified) rendering ──────────────────────────────────────────────
@@ -452,7 +528,18 @@ export interface ModelGroupRow {
 // when ungrouped). Members are ordered like the flat chain — by manual priority
 // under the priority strategy, by live score otherwise — and groups inherit the
 // best member's position so the unified order matches the flat order.
-export function buildGroups(rows: Row[], isManual: boolean): ModelGroupRow[] {
+//
+// With rate-limit usage supplied (#1015) and the table ordering itself (score
+// mode), members and groups whose time-window quota is used up sink to the
+// bottom so healthy models stay on top. Both passes are stable sorts, so the
+// score order survives inside each partition. Manual mode deliberately opts
+// out: the visible order there is the operator's explicit drag-arranged ladder
+// and must not reshuffle under them (the graying still applies).
+export function buildGroups(
+  rows: Row[],
+  isManual: boolean,
+  rateUsage?: ReadonlyMap<number, RateLimitUsageRow>,
+): ModelGroupRow[] {
   const map = new Map<string, Row[]>()
   for (const r of rows) {
     const key = r.groupKey ?? `solo:${r.modelDbId}`
@@ -470,7 +557,22 @@ export function buildGroups(rows: Row[], isManual: boolean): ModelGroupRow[] {
       ? Math.min(...a.members.map(m => m.priority)) - Math.min(...b.members.map(m => m.priority))
       : Math.max(...b.members.map(m => m.score ?? 0)) - Math.max(...a.members.map(m => m.score ?? 0)),
   )
+  if (rateUsage && !isManual) {
+    const depleted = (m: Row) => isMemberDepleted(rateUsage.get(m.modelDbId))
+    for (const g of groups) g.members.sort((a, b) => Number(depleted(a)) - Number(depleted(b)))
+    groups.sort((a, b) => Number(isGroupDepleted(a.members, rateUsage)) - Number(isGroupDepleted(b.members, rateUsage)))
+  }
   return groups
+}
+
+// Clamp a typed 1-based rank (#1317) to a valid 0-based index into the visible
+// chain. Jump-to-rank edits clamp instead of erroring: 1 means "front", a
+// number past the end means "last", and garbage falls back to staying put.
+export function clampRankToIndex(toRank: number, length: number): number {
+  if (!Number.isFinite(toRank)) return -1
+  const i = Math.trunc(toRank) - 1
+  if (i < 0) return 0
+  return i > length - 1 ? length - 1 : i
 }
 
 /**
@@ -487,7 +589,7 @@ export function groupMatchesQuery(
     label: string
     members: Array<{
       platform: string; modelId: string; displayName: string
-      canonicalId?: string; source?: 'catalog' | 'custom'
+      canonicalId?: string; source?: 'catalog' | 'custom' | 'discovered'
       keyLabel?: string | null; endpointScope?: string | null
     }>
   },

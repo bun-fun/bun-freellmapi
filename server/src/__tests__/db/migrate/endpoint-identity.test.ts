@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'vitest';
 import { runMigrations } from '../../../db/migrate/runner.js';
 import { up as runLegacyBaseline } from '../../../db/migrations/20260101_000000_legacy_baseline.js';
@@ -74,7 +74,8 @@ describe('custom model endpoint identity migration', () => {
       ).all(seededProfileId, seededModelId);
       const fallbackBefore = chainOf();
       const profileBefore = profileOf();
-      const totalBefore = (db.prepare('SELECT COUNT(*) AS n FROM models').get() as { n: number }).n;
+      const countModels = () => (db.prepare("SELECT COUNT(*) AS n FROM models WHERE platform != 'github'").get() as { n: number }).n;
+      const totalBefore = countModels();
 
       await runMigrations(db, 'up');
 
@@ -87,9 +88,9 @@ describe('custom model endpoint identity migration', () => {
       expect(chainOf()).toEqual(fallbackBefore);
       expect(profileOf()).toEqual(profileBefore);
       expect(db.pragma('foreign_key_check')).toEqual([]);
-      // Nothing was dropped on the way through (later migrations only add rows).
-      expect((db.prepare('SELECT COUNT(*) AS n FROM models').get() as { n: number }).n)
-        .toBeGreaterThanOrEqual(totalBefore);
+      // Nothing was dropped on the way through: later migrations only add rows,
+      // apart from the retired GitHub provider's (#1557).
+      expect(countModels()).toBeGreaterThanOrEqual(totalBefore);
     } finally {
       db.close();
     }

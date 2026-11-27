@@ -18,7 +18,7 @@
 // hit_count / last_hit_at_ms carry the savings stats: a store writes them and
 // every hit updates the row, so the dashboard numbers survive a restart. Both
 // writes are queued off the proxy hot path (services/cache.ts drains them on
-// the next tick) because better-sqlite3 is synchronous.
+// the next tick) because the database driver is synchronous.
 // created_at_ms anchors TTL checks; expires_at_ms is a denormalized
 // created_at_ms + TTL for cheap startup purges and index scans.
 // Rows are dropped whenever their memory entry goes (TTL expiry, LRU eviction,

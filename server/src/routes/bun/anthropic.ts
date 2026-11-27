@@ -530,6 +530,7 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
   }
   const resp = finalResponseRef.value ?? finalResponse;
   return resp ?? new Response('Internal error', { status: 500 });
+}
 
 /** Map the shared exhaustion kind onto an Anthropic-shaped error type. */
 function anthropicExhaustionType(kind: string): string {

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isInBandQuotaNotice, isUpstreamClassificationOutput } from '../../lib/error-classify.js';
+import { isUpstreamClassificationOutput, isInBandQuotaNotice } from '../../lib/error-classify.js';
 
 /**
  * #809: kilo's free relay sometimes answers with a bare "safe"/"unsafe" — an
@@ -100,5 +100,10 @@ describe('in-band relay quota notices', () => {
     expect(isInBandQuotaNotice('   ')).toBe(false);
     expect(isInBandQuotaNotice(null)).toBe(false);
     expect(isInBandQuotaNotice(42)).toBe(false);
+  });
+
+  it('keeps the #809 rule unchanged: "safe" still only fires on kilo', () => {
+    expect(isUpstreamClassificationOutput('safe', 'custom')).toBe(false);
+    expect(isUpstreamClassificationOutput('safe', 'kilo')).toBe(true);
   });
 });

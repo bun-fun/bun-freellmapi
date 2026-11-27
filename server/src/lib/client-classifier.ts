@@ -1,3 +1,5 @@
+import type { Request } from 'express';
+
 export const CLIENT_AGENTS = [
   'claude-code',
   'codex',
@@ -15,6 +17,10 @@ export const CLIENT_AGENTS = [
   'atomcode',
   'openclaw',
   'hermes-agent',
+  'pi',
+  'reasonix',
+  'zero',
+  'zcode',
   'cursor',
   'gemini-cli',
   'zed',
@@ -28,20 +34,32 @@ export const CLIENT_AGENTS = [
 export type ClientAgent = (typeof CLIENT_AGENTS)[number];
 
 function header(req: Request, name: string): string {
-  return req.headers.get(name)?.toLowerCase() ?? '';
+  const raw = req.headers[name];
+  return (Array.isArray(raw) ? raw[0] : raw)?.toLowerCase() ?? '';
 }
 
 /**
  * Best-effort classifier from stable protocol/header signals first, then UA.
- * Adapted for Bun's native Request (Web API) instead of Express Request.
+ * It intentionally returns a coarse enum: analytics should remain useful when
+ * a client revs its version string or wraps an underlying SDK.
  */
 export function classifyClientAgent(req: Request): ClientAgent {
-  const url = new URL(req.url);
-  const path = url.pathname.toLowerCase();
+  const path = (req.originalUrl ?? req.url ?? '').split('?')[0].toLowerCase();
   const tokenizedPath = path.replace(/^\/v1\/t\/[^/]+/, '');
   const ua = header(req, 'user-agent');
 
+  // Strongest signal first: the dedicated session header only Claude Code sets.
   if (header(req, 'x-claude-code-session-id')) return 'claude-code';
+  // ZCode (Desktop and CLI) stamps every model request with its own headers:
+  // `x-zcode-app-version: 3.15.3`, `x-title: Z Code@cli`. It also sends
+  // x-session-id, so this must run before the /v1/messages fallback below
+  // that reads that header as Claude Code.
+  if (header(req, 'x-zcode-app-version') || header(req, 'x-title').startsWith('z code')) return 'zcode';
+
+  // UA signals must beat wire-format fallbacks: Qwen Code speaks the Gemini
+  // wire on /v1beta, and a plain openai SDK can call /v1/responses — neither
+  // should be counted as the surface's flagship client. Claude Code's real UA
+  // is `claude-cli/x.y.z (external, cli)`.
   if (/claude[- ]?code|\bclaude-cli\b/.test(ua)) return 'claude-code';
   if (/\bcodex\b/.test(ua)) return 'codex';
   if (/qwen[- ]?code|\bqwen-cli\b/.test(ua)) return 'qwen-code';
@@ -63,6 +81,16 @@ export function classifyClientAgent(req: Request): ClientAgent {
   // `default_headers` sends `hermes-agent`, and its /v1/models probe sends
   // `hermes-cli/<version>` on its own.
   if (/hermes[- ]?agent|\bhermes-cli\b/.test(ua)) return 'hermes-agent';
+  // Pi likewise only names itself to hosts it knows; the generator's provider
+  // header sends `pi-coding-agent`, and Pi's own UA is
+  // `pi/<version> (<platform>; node/<version>; <arch>)`.
+  if (/\bpi-coding-agent\b|^pi\/\d/.test(ua)) return 'pi';
+  // Reasonix sends `Reasonix/<version>` to every endpoint on its own.
+  if (/^reasonix\//.test(ua)) return 'reasonix';
+  // Zero (Twigpine/zero) sends `zero/<version>` (builds add `+up.<n>.<sha>...` build metadata).
+  if (/^zero\/\d/.test(ua)) return 'zero';
+  // A ZCode build without the x-zcode-* headers still leads its UA with `zcode`.
+  if (/\bzcode\b/.test(ua)) return 'zcode';
   if (/opencode/.test(ua)) return 'opencode';
   if (/\bcline\b/.test(ua)) return 'cline';
   // The Roo Code extension and CLI send `RooCode/<version>`.
@@ -77,9 +105,12 @@ export function classifyClientAgent(req: Request): ClientAgent {
   if (/anthropic|claude-sdk/.test(ua)) return 'anthropic-sdk';
   if (/openai|langchain|litellm/.test(ua)) return 'openai-sdk';
 
+  // Wire-format fallbacks for clients with no recognizable UA.
   if (path.startsWith('/v1/responses') || tokenizedPath.startsWith('/responses')) return 'codex';
   if (path.startsWith('/v1beta/')) return 'gemini-cli';
   if (path.startsWith('/v1/messages')) {
+    // anthropic.ts session affinity treats x-session-id as a Claude Code
+    // signal on this surface; anything else Anthropic-shaped stays coarse.
     return header(req, 'x-session-id') ? 'claude-code' : 'anthropic-sdk';
   }
   if (tokenizedPath.startsWith('/api/chat')

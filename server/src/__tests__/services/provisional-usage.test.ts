@@ -100,7 +100,7 @@ describe('in-flight leases count against the quota gates', () => {
 
   it('ignores an aged-out lease so a leak cannot block the gate forever', () => {
     const now = Date.now();
-    // Older than the 30-minute backstop floor.
+    // Older than the backstop age (30 min floor for a 120s platform timeout).
     acquireLease('groq', 'm1', keyId, 100, now - 31 * 60 * 1000);
     expect(canMakeRequest('groq', 'm1', keyId, limits(1))).toBe(true);
   });

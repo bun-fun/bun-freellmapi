@@ -18,24 +18,24 @@ describe('migration runner', () => {
   it('runs pending migrations up and records applied files', async () => {
     const migrationsDir = createMigrationsDir();
     writeMigration(migrationsDir, '20260608_000001_create_widgets.ts', `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE IF NOT EXISTS widgets (id INTEGER PRIMARY KEY)');
       }
 
-      export function down(db: Database.Database): void {
+      export function down(db: Db): void {
         db.exec('DROP TABLE IF EXISTS widgets');
       }
     `);
     writeMigration(migrationsDir, '20260608_000002_create_gadgets.ts', `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE IF NOT EXISTS gadgets (id INTEGER PRIMARY KEY)');
       }
 
-      export function down(db: Database.Database): void {
+      export function down(db: Db): void {
         db.exec('DROP TABLE IF EXISTS gadgets');
       }
     `);
@@ -59,24 +59,24 @@ describe('migration runner', () => {
   it('runs one down migration and removes its migrations row', async () => {
     const migrationsDir = createMigrationsDir();
     writeMigration(migrationsDir, '20260608_000001_create_widgets.ts', `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE IF NOT EXISTS widgets (id INTEGER PRIMARY KEY)');
       }
 
-      export function down(db: Database.Database): void {
+      export function down(db: Db): void {
         db.exec('DROP TABLE IF EXISTS widgets');
       }
     `);
     writeMigration(migrationsDir, '20260608_000002_create_gadgets.ts', `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE IF NOT EXISTS gadgets (id INTEGER PRIMARY KEY)');
       }
 
-      export function down(db: Database.Database): void {
+      export function down(db: Db): void {
         db.exec('DROP TABLE IF EXISTS gadgets');
       }
     `);
@@ -98,14 +98,14 @@ describe('migration runner', () => {
   it('skips already-applied migrations on later up runs', async () => {
     const migrationsDir = createMigrationsDir();
     writeMigration(migrationsDir, '20260608_000001_insert_counter.ts', `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE IF NOT EXISTS run_counter (value INTEGER NOT NULL)');
         db.prepare('INSERT INTO run_counter (value) VALUES (1)').run();
       }
 
-      export function down(db: Database.Database): void {
+      export function down(db: Db): void {
         db.exec('DROP TABLE IF EXISTS run_counter');
       }
     `);
@@ -127,14 +127,14 @@ describe('migration runner', () => {
   it('rolls back a failing up migration and does not record it', async () => {
     const migrationsDir = createMigrationsDir();
     writeMigration(migrationsDir, '20260608_000001_fails.ts', `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE failed_table (id INTEGER PRIMARY KEY)');
         throw new Error('boom');
       }
 
-      export function down(db: Database.Database): void {
+      export function down(db: Db): void {
         db.exec('DROP TABLE IF EXISTS failed_table');
       }
     `);
@@ -154,24 +154,24 @@ describe('migration runner', () => {
   it('runs the legacy baseline even when the legacy sentinel schema exists', async () => {
     const migrationsDir = createMigrationsDir();
     writeMigration(migrationsDir, LEGACY_BASELINE_FILENAME, `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE IF NOT EXISTS baseline_ran (id INTEGER PRIMARY KEY)');
       }
 
-      export function down(_db: Database.Database): void {
+      export function down(_db: Db): void {
         throw new Error('baseline is irreversible');
       }
     `);
     writeMigration(migrationsDir, '20260608_000001_after_baseline.ts', `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE IF NOT EXISTS after_baseline (id INTEGER PRIMARY KEY)');
       }
 
-      export function down(db: Database.Database): void {
+      export function down(db: Db): void {
         db.exec('DROP TABLE IF EXISTS after_baseline');
       }
     `);
@@ -202,13 +202,13 @@ describe('migration runner', () => {
   it('runs the legacy baseline normally for fresh DBs', async () => {
     const migrationsDir = createMigrationsDir();
     writeMigration(migrationsDir, LEGACY_BASELINE_FILENAME, `
-      import type Database from 'better-sqlite3';
+      import type { Db } from '../../../db/types.js';
 
-      export function up(db: Database.Database): void {
+      export function up(db: Db): void {
         db.exec('CREATE TABLE models (id INTEGER PRIMARY KEY, supports_tools INTEGER NOT NULL DEFAULT 0)');
       }
 
-      export function down(_db: Database.Database): void {
+      export function down(_db: Db): void {
         throw new Error('baseline is irreversible');
       }
     `);

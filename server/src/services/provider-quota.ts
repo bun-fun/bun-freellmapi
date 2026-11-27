@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { getDb } from '../db/index.js';
 // Single shared Retry-After parser (was duplicated here and in providers/base.ts).
 import { parseRetryAfterMs } from '../providers/base.js';
@@ -53,8 +52,6 @@ export interface QuotaObservationView extends ProviderQuotaState {
   createdAt: string;
 }
 
-const contextStore = new AsyncLocalStorage<QuotaObservationContext>();
-
 const DEFAULT_CONFIDENCE: Record<QuotaObservationSource, number> = {
   header: 1,
   quota_api: 1,
@@ -63,14 +60,6 @@ const DEFAULT_CONFIDENCE: Record<QuotaObservationSource, number> = {
   documentation: 0.35,
   probe: 0.6,
 };
-
-export function runWithQuotaObservationContext<T>(context: QuotaObservationContext, fn: () => T): T {
-  return contextStore.run(context, fn);
-}
-
-export function getQuotaObservationContext(): QuotaObservationContext | undefined {
-  return contextStore.getStore();
-}
 
 function isoNow(): string {
   return new Date().toISOString();
@@ -117,6 +106,28 @@ export function inferPoolForPlatform(platform: Platform, modelId?: string | null
   if (platform === 'cerebras') return 'cerebras::shared';
   if (platform === 'sail') return 'sail::monthly-credit';
   if (platform === 'aclide') return 'aclide::monthly-credit';
+  if (platform === 'speka') return 'speka::monthly-credit';
+  if (platform === 'nabh') return 'nabh::monthly-credit';
+  if (platform === 'zro') return 'zro::daily-free';
+  if (platform === 'novai') return 'novai::daily-free';
+  if (platform === 'varosity') return 'varosity::account-credit';
+  if (platform === 'rime') return 'rime::monthly-credit';
+  if (platform === 'typecast') return 'typecast::monthly-credit';
+  if (platform === 'cartesia') return 'cartesia::monthly-credit';
+  if (platform === 'silvr') return 'silvr::daily-free';
+  if (platform === 'freetts') return 'freetts::monthly-characters';
+  if (platform === 'freeinference') return 'freeinference::daily-free';
+  if (platform === 'freemodel') return 'freemodel::account-free';
+  if (platform === 'apinex') return 'apinex::daily-free';
+  // onomeo: one 30-calls/5-hour account allowance across every free model,
+  // so one pool (issue #1460).
+  if (platform === 'onomeo') return 'onomeo::five-hour-free';
+  // IteraCompute: one 30M-token monthly account allowance across every free
+  // model (input + output combined), so one pool (issue #1649).
+  if (platform === 'iteracompute') return 'iteracompute::monthly-free';
+  if (platform === 'plugsky') return 'plugsky::fair-use';
+  if (platform === 'inferbase') return 'inferbase::managed-free';
+  if (platform === 'simplellm') return 'simplellm::free';
   if (platform === 'electronhub') return normalizedModelId.endsWith(':free') ? 'electronhub::daily-free' : 'electronhub::weekly-credit';
   if (platform === 'experiential') return 'experiential::monthly-credit';
   if (platform === 'router9') return 'router9::monthly-credit';
@@ -134,7 +145,6 @@ export function inferPoolForPlatform(platform: Platform, modelId?: string | null
   if (platform === 'sambanova') return 'sambanova::shared';
   if (platform === 'nvidia') return 'nvidia::credit-pool';
   if (platform === 'mistral') return 'mistral::experiment-pool';
-  if (platform === 'github') return 'github::account';
   if (platform === 'cohere') return 'cohere::trial-pool';
   if (platform === 'cloudflare') return 'cloudflare::account';
   if (platform === 'zhipu') return 'zhipu::account';
@@ -171,20 +181,39 @@ export function inferPoolForPlatform(platform: Platform, modelId?: string | null
   // AnyAPI: the free tier is one 100K-tokens/day budget for the whole account,
   // shared across every free/basic model — so one pool, not one per model.
   if (platform === 'anyapi') return 'anyapi::free';
+  if (platform === 'powertokens') return 'powertokens::account';
+  // cheapllm.shop counts its hourly free tier per account, across requests.
+  if (platform === 'puter') return 'puter::account';
+  if (platform === 'cheapllm') return 'cheapllm::account';
+  // LLM.kiwi: one 20-requests/minute window per account across `auto` and `hrllm`.
+  if (platform === 'llmkiwi') return 'llmkiwi::account';
   // ModelScope: one 2000-requests/day quota across the whole account.
   if (platform === 'modelscope') return 'modelscope::account';
   return normalizedModelId ? `${platform}::${normalizedModelId}` : `${platform}::account`;
 }
 
 function isSharedPool(platform: Platform): boolean {
+  if (platform === 'varosity') return true;
+  if (platform === 'rime') return true;
+  if (platform === 'typecast' || platform === 'cartesia' || platform === 'silvr') return true;
+  if (platform === 'freetts') return true;
+  if (platform === 'freemodel') return true;
+  if (platform === 'apinex') return true;
+  if (platform === 'onomeo') return true;
+  if (platform === 'iteracompute') return true;
   if (platform === 'aclide') return true;
+  if (platform === 'speka') return true;
+  if (platform === 'plugsky') return true;
+  if (platform === 'inferbase' || platform === 'simplellm') return true;
   if (['electronhub', 'experiential', 'router9', 'septor', 'clod', 'speechify', 'blaze', 'lucidity', 'airforce', 'dreamprompting', 'waterfall', 'logfare'].includes(platform)) return true;
-  return ['openrouter', 'google', 'groq', 'cerebras', 'sail', 'bai', 'radeon', 'sambanova', 'nvidia', 'mistral', 'github', 'cohere', 'cloudflare', 'zhipu', 'ollama', 'kilo', 'pollinations', 'llm7', 'huggingface', 'opencode', 'routeway', 'bazaarlink', 'ainative', 'aion', 'requesty', 'navy', 'nara', 'sealion', 'orcarouter', 'unorouter', 'xkiro', 'anyapi', 'modelscope', 'aihorde'].includes(platform);
+  return ['openrouter', 'google', 'groq', 'cerebras', 'sail', 'bai', 'radeon', 'sambanova', 'nvidia', 'mistral', 'cohere', 'cloudflare', 'zhipu', 'ollama', 'kilo', 'pollinations', 'llm7', 'huggingface', 'opencode', 'routeway', 'bazaarlink', 'ainative', 'aion', 'requesty', 'navy', 'nara', 'sealion', 'orcarouter', 'unorouter', 'xkiro', 'anyapi', 'powertokens', 'cheapllm', 'llmkiwi', 'puter', 'modelscope', 'aihorde'].includes(platform);
 }
 
 type HeaderSpec = { metric: QuotaMetric; limit: string; remaining?: string; reset?: string; strategy?: QuotaResetStrategy };
 
 const HEADER_SPECS: Partial<Record<Platform, HeaderSpec[]>> = {
+  // The bare headers describe a rate window, not the monthly balance.
+  freemodel: [{ metric: 'requests', limit: 'x-ratelimit-limit', remaining: 'x-ratelimit-remaining', reset: 'x-ratelimit-reset', strategy: 'provider_reported' }],
   // Observe upstream limits without inventing per-model budgets. CLōD's
   // rate window is distinct from its daily grant; Speechify bills characters,
   // not tokens, and does not publish token headers.
@@ -200,6 +229,10 @@ const HEADER_SPECS: Partial<Record<Platform, HeaderSpec[]>> = {
     { metric: 'credits', limit: 'x-credits-limit', remaining: 'x-credits-remaining', reset: 'x-credits-reset', strategy: 'provider_reported' },
   ],
   septor: [
+    { metric: 'requests', limit: 'x-ratelimit-limit', remaining: 'x-ratelimit-remaining', reset: 'x-ratelimit-reset', strategy: 'provider_reported' },
+  ],
+  // Live 2026-11-23: x-ratelimit-limit 20 with a reset on the next minute.
+  llmkiwi: [
     { metric: 'requests', limit: 'x-ratelimit-limit', remaining: 'x-ratelimit-remaining', reset: 'x-ratelimit-reset', strategy: 'provider_reported' },
   ],
   // Live-observed account-wide rolling-minute headers; no invented limits or
@@ -237,16 +270,15 @@ const HEADER_SPECS: Partial<Record<Platform, HeaderSpec[]>> = {
 };
 
 function extractContext(opts: Pick<QuotaObservationInput, 'platform' | 'modelId' | 'quotaPoolKey' | 'keyId' | 'providerAccountId' | 'endpoint'> = {}) {
-  const context = getQuotaObservationContext();
-  const platform = opts.platform ?? context?.platform;
+  const platform = opts.platform;
   if (!platform) return null;
   return {
     platform,
-    keyId: opts.keyId ?? context?.keyId ?? 0,
-    providerAccountId: opts.providerAccountId ?? context?.providerAccountId ?? null,
-    modelId: opts.modelId ?? context?.modelId ?? null,
-    quotaPoolKey: opts.quotaPoolKey ?? context?.quotaPoolKey ?? inferPoolForPlatform(platform, opts.modelId ?? context?.modelId),
-    endpoint: opts.endpoint ?? context?.endpoint ?? null,
+    keyId: opts.keyId ?? 0,
+    providerAccountId: opts.providerAccountId ?? null,
+    modelId: opts.modelId ?? null,
+    quotaPoolKey: opts.quotaPoolKey ?? inferPoolForPlatform(platform, opts.modelId),
+    endpoint: opts.endpoint ?? null,
   };
 }
 
@@ -346,12 +378,11 @@ export function parseQuotaObservationsFromResponse(
 }
 
 export function recordQuotaObservation(input: QuotaObservationInput): ProviderQuotaObservation | null {
-  const context = getQuotaObservationContext();
-  const platform = input.platform ?? context?.platform;
+  const platform = input.platform;
   if (!platform) return null;
 
-  const keyId = input.keyId ?? context?.keyId ?? 0;
-  const quotaPoolKey = input.quotaPoolKey ?? context?.quotaPoolKey ?? inferPoolForPlatform(platform, input.modelId ?? context?.modelId);
+  const keyId = input.keyId ?? 0;
+  const quotaPoolKey = input.quotaPoolKey ?? inferPoolForPlatform(platform, input.modelId);
   const metric = input.metric ?? 'requests';
   const source = input.source ?? 'probe';
   const resetStrategy = input.resetStrategy ?? 'unknown';
@@ -362,9 +393,9 @@ export function recordQuotaObservation(input: QuotaObservationInput): ProviderQu
   const resetAt = input.resetAt ?? null;
   const retryAfterMs = input.retryAfterMs ?? null;
   const notes = input.notes ?? null;
-  const providerAccountId = input.providerAccountId ?? context?.providerAccountId ?? null;
-  const modelId = input.modelId ?? context?.modelId ?? null;
-  const endpoint = input.endpoint ?? context?.endpoint ?? null;
+  const providerAccountId = input.providerAccountId ?? null;
+  const modelId = input.modelId ?? null;
+  const endpoint = input.endpoint ?? null;
   const statusCode = input.statusCode ?? null;
   const rawJson = input.rawJson ?? null;
   let db;

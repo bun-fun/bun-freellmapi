@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { up, down } from '../../../db/migrations/20260802_000001_custom_endpoint_host_labels.js';
 

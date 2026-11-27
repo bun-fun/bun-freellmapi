@@ -57,11 +57,15 @@ afterEach(() => {
 describe('database runtime hardening', () => {
   it('sets a busy timeout so concurrent writers wait instead of erroring', () => {
     const db = connectDb(tempDbPath());
-    // pragma() returns a scalar or a row list depending on driver; normalise.
+    // pragma() returns a scalar, a single-row object, or a row list depending
+    // on driver (node:sqlite → array, bun:sqlite → object, better-sqlite3 →
+    // scalar/row-list).  Normalise all three shapes.
     const raw = db.pragma('busy_timeout');
     const value = Array.isArray(raw)
       ? Number((raw[0] as Record<string, unknown>).timeout ?? (raw[0] as Record<string, unknown>).busy_timeout)
-      : Number(raw);
+      : (typeof raw === 'object' && raw !== null)
+        ? Number((raw as Record<string, unknown>).busy_timeout ?? (raw as Record<string, unknown>).timeout)
+        : Number(raw);
     expect(value).toBe(5000);
   });
 
@@ -70,13 +74,17 @@ describe('database runtime hardening', () => {
     const fk = db.pragma('foreign_keys');
     const fkValue = Array.isArray(fk)
       ? Number((fk[0] as Record<string, unknown>).foreign_keys)
-      : Number(fk);
+      : (typeof fk === 'object' && fk !== null)
+        ? Number((fk as Record<string, unknown>).foreign_keys)
+        : Number(fk);
     expect(fkValue).toBe(1);
 
     const jm = db.pragma('journal_mode');
     const jmValue = Array.isArray(jm)
       ? String((jm[0] as Record<string, unknown>).journal_mode)
-      : String(jm);
+      : (typeof jm === 'object' && jm !== null)
+        ? String((jm as Record<string, unknown>).journal_mode)
+        : String(jm);
     expect(jmValue.toLowerCase()).toBe('wal');
   });
 
