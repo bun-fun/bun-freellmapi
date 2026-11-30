@@ -211,12 +211,12 @@ export function initDb(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='migrations'"
     ).get();
     if (!ready) {
-      console.error(
-        '\n  [dev] Database not initialised. Run:\n\n' +
-        '    npm run db:migration:up\n\n' +
-        '  Then restart the server.\n'
-      );
-      process.exit(1);
+      // No database file (or an empty one): apply every migration so a fresh
+      // checkout boots without a manual `db:migration:up`. An existing dev DB
+      // already carries the migrations table and stays manual, so the operator
+      // controls when it catches up to a newer schema.
+      console.log('[db] no initialised database found — applying migrations to create it');
+      runMigrationsSync(db, 'up');
     }
   }
 
