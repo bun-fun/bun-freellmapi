@@ -224,7 +224,7 @@ export default function FallbackPage() {
   const strategyMutation = useMutation({
     mutationFn: (payload: {
       strategy: RoutingStrategy; weights?: RoutingWeights; exploreEnabled?: boolean
-      peakHoursAdjust?: boolean; peakStartHour?: number; peakEndHour?: number; peakTimezone?: string
+      peakHours?: Partial<import('@/lib/routing').PeakHoursConfig>
       keySelectionStrategy?: KeySelectionStrategy; cooldownCeilingMs?: number | null
       decisionModel?: string; decisionMinProbability?: number
     }) =>
@@ -564,10 +564,10 @@ export default function FallbackPage() {
                   that one explains live behaviour. */}
               {!isManual && routing && (
                 <PeakHoursControls
-                  routing={routing}
+                  config={routing.peakHours}
                   strategy={strategy}
                   saving={strategyMutation.isPending}
-                  onSave={p => strategyMutation.mutate({ strategy, ...p })}
+                  onSave={p => strategyMutation.mutate({ strategy, peakHours: p })}
                 />
               )}
 

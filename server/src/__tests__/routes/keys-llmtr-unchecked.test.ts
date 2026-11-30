@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
-import type { Express } from 'express';
 import { Database } from 'bun:sqlite';
 import { createApp } from '../../app.js';
 import { initDb, getDb } from '../../db/index.js';

@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
-import type { Express } from 'express';
 
 // Script the provider per-test: every platform resolves to this fake, so the
 // first chain model gets emptyResult/emptyStream and the failover target gets
@@ -17,7 +16,7 @@ vi.mock('../../providers/index.js', async (importOriginal) => {
   };
 });
 
-const { createApp } = await import('../../app.js');
+const { createApp, type App } = await import('../../app.js');
 const { initDb, getDb, getUnifiedApiKey } = await import('../../db/index.js');
 const { encrypt } = await import('../../lib/crypto.js');
 const { setRoutingStrategy } = await import('../../services/router.js');

@@ -5,7 +5,6 @@
 // key the router would never touch (scoped away, disabled, unhealthy) is wrong
 // in both directions.
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
-import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { getDb, initDb } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';

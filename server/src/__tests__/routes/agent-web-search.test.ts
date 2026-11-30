@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
-import type { Express } from 'express';
 
 // Agent web search (#1174): Claude Code's Anthropic `web_search_*` server tool
 // and Codex's Responses `web_search` tool are answered from the gateway's

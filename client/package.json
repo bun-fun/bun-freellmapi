@@ -47,8 +47,8 @@
     "globals": "^17.4.0",
     "typescript": "~6.0.2",
     "typescript-eslint": "^8.58.0",
-    "vite": "^8.0.4",
-    "vitest": "^5.0.5"
+    "vite": "latest",
+    "vitest": "latest"
   },
   "engines": {
     "node": ">=20.18.0 <25.0.0",

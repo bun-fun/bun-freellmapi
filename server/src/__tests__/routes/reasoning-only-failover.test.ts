@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
-import type { Express } from 'express';
 
 // Reasoning-only responses used to pass as success on the shared inbound-chat
 // lane (#1184): the empty-completion check required the turn to have no text,
@@ -28,7 +27,7 @@ vi.mock('../../providers/index.js', async (importOriginal) => {
   };
 });
 
-const { createApp } = await import('../../app.js');
+const { createApp, type App } = await import('../../app.js');
 const { initDb, getDb, setSetting, getUnifiedApiKey } = await import('../../db/index.js');
 const { encrypt } = await import('../../lib/crypto.js');
 const { setRoutingStrategy } = await import('../../services/router.js');

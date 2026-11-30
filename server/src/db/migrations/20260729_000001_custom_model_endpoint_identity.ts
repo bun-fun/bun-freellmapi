@@ -27,6 +27,7 @@
 // Schema only — no catalog data.
 
 import type { Db } from '../types.js';
+import { ensureCol } from '../migrate/runner.js';
 
 // The models table as of this migration, plus the new column. Written out in
 // full rather than derived, so the rebuilt schema is auditable here and
@@ -118,6 +119,13 @@ function rebuildModels(db: Db, extraColumns: string, copiedColumns: string, uniq
 }
 
 export function up(db: Db): void {
+  // The `dev_managed` provenance flag and the `paid_*` pricing columns are added
+  // by later migrations/out of band — rebuilds copy the old table's columns
+  // verbatim, so they must exist before the table is rebuilt.
+  ensureCol(db, 'models', 'dev_managed', 'INTEGER NOT NULL DEFAULT 0');
+  ensureCol(db, 'models', 'paid_input_per_m', 'REAL');
+  ensureCol(db, 'models', 'paid_output_per_m', 'REAL');
+
   rebuildModels(
     db,
     `,\n      endpoint_scope TEXT NOT NULL DEFAULT ''`,

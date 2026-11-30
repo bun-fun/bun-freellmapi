@@ -1,5 +1,3 @@
-import type { Request, Response, NextFunction } from 'express';
-
 // Per-IP fixed-window rate limiter for the public /v1 proxy (#35, item #6).
 //
 // The /v1 surface authenticates with the unified API key but has no password
@@ -31,18 +29,58 @@ function parseLimit(): number {
   return Math.floor(n);
 }
 
+interface WindowState {
+  count: number;
+  resetAt: number;
+}
+
+function ipOf(request: Request): string {
+  // Bun does not resolve req.ip like Express does: the terminating gateway
+  // usually forwards the client address and the socket carries anything left.
+  const forwarded = request.headers.get('x-forwarded-for');
+  const closer = forwarded ? forwarded.split(',').map(s => s.trim()).find(s => s) : undefined;
+  return closer ?? request.socket?.remoteAddress ?? 'unknown';
+}
+
+function limitHeaders(limit: number, count: number, resetAt: number, retryAfter: number): Record<string, string> {
+  return {
+    'X-RateLimit-Limit': String(limit),
+    'X-RateLimit-Remaining': String(Math.max(0, limit - count)),
+    'X-RateLimit-Reset': String(Math.ceil(resetAt / 1000)),
+    'Retry-After': String(retryAfter),
+  };
+}
+
+function rateLimitResponse(limit: number, state: WindowState): Response | null {
+  const retryAfter = Math.max(1, Math.ceil((state.resetAt - Date.now()) / 1000));
+  return new Response(JSON.stringify({
+    error: {
+      message: `Rate limit exceeded: more than ${limit} requests per minute. Retry in ${retryAfter}s.`,
+      type: 'rate_limit_error',
+    },
+  }), {
+    status: 429,
+    headers: limitHeaders(limit, state.count, state.resetAt, retryAfter),
+  });
+}
+
+function pruneWindows(windows: Map<string, WindowState>, now: number, max: number): void {
+  if (windows.size > max) {
+    for (const [key, value] of windows) {
+      if (now >= value.resetAt) windows.delete(key);
+    }
+  }
+}
+
 export function createProxyRateLimiter(rpmLimit?: number) {
   const limit = rpmLimit !== undefined ? Math.floor(Math.max(0, rpmLimit)) : parseLimit();
   const windows = new Map<string, WindowState>();
 
-  return function proxyRateLimit(req: Request, res: Response, next: NextFunction): void {
-    if (limit === 0) {
-      next();
-      return;
-    }
+  return function proxyRateLimit(request: Request): Response | null {
+    if (limit === 0) return null;
 
     const now = Date.now();
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const ip = ipOf(request);
 
     let state = windows.get(ip);
     if (!state || now >= state.resetAt) {
@@ -51,29 +89,11 @@ export function createProxyRateLimiter(rpmLimit?: number) {
     }
     state.count += 1;
 
-    if (windows.size > MAX_TRACKED_IPS) {
-      for (const [key, value] of windows) {
-        if (now >= value.resetAt) windows.delete(key);
-      }
-    }
+    pruneWindows(windows, now, MAX_TRACKED_IPS);
+    if (state.count > limit) return rateLimitResponse(limit, state);
 
-    res.setHeader('X-RateLimit-Limit', String(limit));
-    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, limit - state.count)));
-    res.setHeader('X-RateLimit-Reset', String(Math.ceil(state.resetAt / 1000)));
-
-    if (state.count > limit) {
-      const retryAfter = Math.max(1, Math.ceil((state.resetAt - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfter));
-      res.status(429).json({
-        error: {
-          message: `Rate limit exceeded: more than ${limit} requests per minute. Retry in ${retryAfter}s.`,
-          type: 'rate_limit_error',
-        },
-      });
-      return;
-    }
-
-    next();
+    // No longer hitting the limit: the caller may continue.
+    return null;
   };
 }
 
@@ -102,14 +122,11 @@ export function createAdminRateLimiter(rpm?: number) {
   const limit = rpm !== undefined ? Math.floor(Math.max(0, rpm)) : parseAdminLimit();
   const windows = new Map<string, WindowState>();
 
-  return function adminRateLimit(req: Request, res: Response, next: NextFunction): void {
-    if (limit === 0) {
-      next();
-      return;
-    }
+  return function adminRateLimit(request: Request): Response | null {
+    if (limit === 0) return null;
 
     const now = Date.now();
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const ip = ipOf(request);
 
     let state = windows.get(ip);
     if (!state || now >= state.resetAt) {
@@ -118,28 +135,9 @@ export function createAdminRateLimiter(rpm?: number) {
     }
     state.count += 1;
 
-    if (windows.size > MAX_TRACKED_IPS) {
-      for (const [key, value] of windows) {
-        if (now >= value.resetAt) windows.delete(key);
-      }
-    }
+    pruneWindows(windows, now, MAX_TRACKED_IPS);
+    if (state.count > limit) return rateLimitResponse(limit, state);
 
-    res.setHeader('X-RateLimit-Limit', String(limit));
-    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, limit - state.count)));
-    res.setHeader('X-RateLimit-Reset', String(Math.ceil(state.resetAt / 1000)));
-
-    if (state.count > limit) {
-      const retryAfter = Math.max(1, Math.ceil((state.resetAt - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfter));
-      res.status(429).json({
-        error: {
-          message: `Rate limit exceeded: more than ${limit} requests per minute. Retry in ${retryAfter}s.`,
-          type: 'rate_limit_error',
-        },
-      });
-      return;
-    }
-
-    next();
+    return null;
   };
 }

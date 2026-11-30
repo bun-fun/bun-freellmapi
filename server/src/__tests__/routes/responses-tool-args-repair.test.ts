@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
-import type { Express } from 'express';
 
 // Same scripted-provider mock pattern as proxy-empty-completion.test.ts.
 const chatCompletion = vi.fn();
@@ -15,7 +14,7 @@ vi.mock('../../providers/index.js', async (importOriginal) => {
   };
 });
 
-const { createApp } = await import('../../app.js');
+const { createApp, type App } = await import('../../app.js');
 const { initDb, getDb, getUnifiedApiKey } = await import('../../db/index.js');
 const { encrypt } = await import('../../lib/crypto.js');
 const { setRoutingStrategy } = await import('../../services/router.js');

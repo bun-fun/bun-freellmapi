@@ -54,7 +54,27 @@ const WEB_DIR = path.join(__dirname, '..', 'dist', 'web');
  * Returns an Express-like object so existing test code (app.listen(0),
  * server.address(), server.close()) keeps working.
  */
-export function createApp(): any {
+/** The Bun.serve-based app that `createApp()` returns.
+ *
+ * The same surface the test suite exercises (`listen`/`once`/`close`/`address`)
+ * plus the Express-era no-ops used by the few tests that still mount handlers,
+ * so the suite only reads the JSON that real route handlers return.
+ */
+export interface App {
+  listen(port: number, host?: string, cb?: () => void): any;
+  close(): void;
+  once(event: string, callback: () => void): any;
+  address(): { port: number; address: string } | undefined;
+  use(...args: any[]): any;
+  get(path: string, handler?: any): any;
+  post(path: string, handler?: any): any;
+  put(path: string, handler?: any): any;
+  delete(path: string, handler?: any): any;
+  all(path: string, handler?: any): any;
+  listening: boolean;
+}
+
+export function createApp(): App {
   return new TestServer();
 }
 

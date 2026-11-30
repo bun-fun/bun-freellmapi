@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
-import type { Express } from 'express';
 
 // Mock the provider so we can script 429s without real upstream calls.
 const chatCompletion = vi.fn();
@@ -15,7 +14,7 @@ vi.mock('../../providers/index.js', async (importOriginal) => {
   };
 });
 
-const { createApp } = await import('../../app.js');
+const { createApp, type App } = await import('../../app.js');
 const { initDb, getDb, getUnifiedApiKey } = await import('../../db/index.js');
 const { encrypt } = await import('../../lib/crypto.js');
 const { setRoutingStrategy, hasOtherUsableKey, getAllPenalties } = await import('../../services/router.js');

@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
-import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
 import { extractAnthropicCompat, requestsAutoModeReview, safeguardResultsFor } from '../../routes/anthropic.js';

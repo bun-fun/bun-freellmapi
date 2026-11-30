@@ -1,4 +1,3 @@
-import type { Request, Response } from 'express';
 import type {
   ChatMessage,
   ChatToolCall,

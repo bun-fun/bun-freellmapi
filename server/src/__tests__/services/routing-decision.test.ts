@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import type { Request, Response } from 'express';
 import { initDb, getDb } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';
 import { clearAllCooldowns } from '../../services/ratelimit.js';
@@ -47,9 +46,9 @@ function mockFetch(handler: (url: string, init: RequestInit) => Response | Promi
 
 /** Run `fn` inside a request scope, the way every chat surface runs. */
 function inRequest<T>(fn: () => Promise<T>): Promise<T> {
-  const req = { headers: {}, ip: '127.0.0.1', socket: { remoteAddress: '127.0.0.1' } } as unknown as Request;
+  const req = { headers: {}, ip: '127.0.0.1', socket: { remoteAddress: '127.0.0.1' } } as any;
   return new Promise<T>((resolve, reject) => {
-    clientContextMiddleware(req, {} as Response, () => { fn().then(resolve, reject); });
+    clientContextMiddleware(req, {}, () => { fn().then(resolve, reject); });
   });
 }
 

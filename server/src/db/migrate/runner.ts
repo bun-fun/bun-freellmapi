@@ -103,6 +103,16 @@ function ensureMigrationsTable(db: Db): void {
   db.exec(CREATE_MIGRATIONS_TABLE_SQL);
 }
 
+/** Add `col` to `table` when it is missing. Migrations that rebuild a table
+ * (the endpoint identity migration rebuilds `models`) copy its columns back, so
+ * every column they copy must exist on the old table — including columns that
+ * other migrations or the runtime code created after the describe. */
+export function ensureCol(db: Db, table: string, col: string, defn: string): void {
+  const existing = db.prepare(`PRAGMA table_info('${table}')`).all() as { name: string }[];
+  if (existing.some(c => c.name === col)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defn}`);
+}
+
 async function runPendingMigrations(
   db: Db,
   records: readonly MigrationRecord[],

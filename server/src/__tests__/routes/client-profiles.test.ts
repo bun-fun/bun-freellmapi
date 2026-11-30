@@ -8,7 +8,6 @@ vi.mock('../../services/router.js', async (importOriginal) => {
   return { ...actual, routeRequest: mockRouteRequest };
 });
 
-import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getUnifiedApiKey } from '../../db/index.js';
 import { mintDashboardToken } from '../helpers/auth.js';

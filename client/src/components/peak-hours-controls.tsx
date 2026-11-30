@@ -1,167 +1,127 @@
 import { useEffect, useState } from 'react'
-import { Clock } from 'lucide-react'
 import { useI18n } from '@/i18n'
-import { Switch } from '@/components/ui/switch'
-import { Input } from '@/components/ui/input'
 import { Tooltip } from '@/components/tooltip'
-import type { PeakHoursConfig } from '@/lib/routing'
+import { PEAK_EXEMPT_STRATEGIES, type PeakHoursConfig, type PeakHoursPatch, type RoutingStrategy } from '@/lib/routing'
 
-// A curated IANA list is friendlier than a free-text field (an invalid
-// timezone is a silent 400 from the server). The current runtime zone is
-// prepended so the toggle is usable out of the box on most installs.
-const COMMON_ZONES = [
-  'UTC',
-  'America/New_York',
-  'America/Chicago',
-  'America/Denver',
-  'America/Los_Angeles',
-  'Europe/London',
-  'Europe/Paris',
-  'Europe/Berlin',
-  'Europe/Moscow',
-  'Asia/Shanghai',
-  'Asia/Tokyo',
-  'Asia/Kolkata',
-  'Asia/Singapore',
-  'Australia/Sydney',
-  'Australia/Perth',
-].sort()
+const HOURS = Array.from({ length: 24 }, (_, i) => i)
 
-function localZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone
-  } catch {
-    return 'UTC'
-  }
+// Server-side defaults (DEFAULT_PEAK_HOURS in server/src/services/scoring.ts).
+// An install whose server predates the nested `peakHours` snapshot — or a
+// test with a partial mock — must still render: without this fallback the
+// component read `config.enabled` on undefined and crashed the whole page.
+const DEFAULT_PEAK_HOURS: PeakHoursConfig = { enabled: false, startHour: 18, endHour: 6, timezone: 'UTC' }
+
+function hourLabel(hour: number): string {
+  return `${String(hour).padStart(2, '0')}:00`
 }
 
-function zoneOptions(current: string): string[] {
-  const set = new Set([current, ...COMMON_ZONES])
-  return [...set].sort()
+/** Whether the runtime recognises this IANA name. Mirrors the server check so a
+ *  typo is caught before it becomes a 400 the user has to decode. */
+function isKnownTimezone(name: string): boolean {
+  if (!name.trim()) return false
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: name })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
- * Peak-hours routing controls (#760): when enabled, the strategy shifts part of
- * a mixed preset's speed weight onto reliability inside the configured window.
- * The block is only shown in non-manual modes for the same reason the
- * exploration toggle is — Manual ignores the adjustment entirely.
- * Every change is an immediate PUT of the full patch (`peakHours`), so the
- * value always renders from the server's GET /routing snapshot.
+ * Opt-in time-of-day reweighting (#760), rendered at the same footnote tier as
+ * the Explore toggle rather than in a card of its own. Off — the default — it
+ * is one checkbox and nothing else; the window inputs appear only once someone
+ * turns it on. Every change is an immediate PUT of a nested `peakHours` patch,
+ * so the value always renders from the server's GET /routing snapshot.
  */
-export function PeakHoursControls({ config, saving, onSave, exempt }: {
-  config: PeakHoursConfig
+export function PeakHoursControls({ config, strategy, saving, onSave }: {
+  config: PeakHoursConfig | undefined
+  strategy: RoutingStrategy
   saving: boolean
-  onSave: (patch: Partial<PeakHoursConfig>) => void
-  /** True when the active strategy is excluded from the adjustment. */
-  exempt: boolean
+  onSave: (patch: PeakHoursPatch) => void
 }) {
   const { t } = useI18n()
-  const zones = zoneOptions(config?.timezone ?? localZone())
+  const cfg = config ?? DEFAULT_PEAK_HOURS
+  // Local scratch for the typed-in timezone; the hour selects commit on change
+  // because their domain is just 0–23.
+  const [tz, setTz] = useState(cfg.timezone)
+  const [tzError, setTzError] = useState(false)
 
-  // Local scratch for typed input; only committed to the server via onSave.
-  // Kept in sync when the server snapshot changes externally.
-  const [enabled, setEnabled] = useState(config.enabled)
-  const [startHour, setStartHour] = useState(config.startHour)
-  const [endHour, setEndHour] = useState(config.endHour)
-  const [timezone, setTimezone] = useState(config.timezone ?? localZone())
-  useEffect(() => {
-    setEnabled(config.enabled)
-    setStartHour(config.startHour)
-    setEndHour(config.endHour)
-    setTimezone(config.timezone ?? localZone())
-  }, [config])
+  // Re-sync when the server's value changes under us (poll, or another tab).
+  useEffect(() => { setTz(cfg.timezone); setTzError(false) }, [cfg.timezone])
 
-  const hoursValid =
-    Number.isInteger(startHour) && startHour >= 0 && startHour <= 23 &&
-    Number.isInteger(endHour) && endHour >= 0 && endHour <= 23
+  const enabled = cfg.enabled
+  const exempt = PEAK_EXEMPT_STRATEGIES.includes(strategy)
 
-  function togglePeak(next: boolean) {
-    setEnabled(next)
-    onSave({ enabled: next })
+  function commitTimezone(value: string) {
+    const next = value.trim()
+    if (next === cfg.timezone) { setTzError(false); return }
+    if (!isKnownTimezone(next)) { setTzError(true); return }
+    setTzError(false)
+    onSave({ timezone: next })
   }
 
   return (
-    <div className="mt-3 border-t pt-3">
+    <div className="mt-2">
       <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
-        <Switch
+        <input
+          type="checkbox"
           checked={enabled}
           disabled={saving}
-          onCheckedChange={togglePeak}
-          aria-label={t('strategies.peakHours')}
+          onChange={e => onSave({ enabled: e.target.checked })}
+          className="size-3.5 accent-foreground"
         />
-        <span className="inline-flex items-center gap-1.5 text-xs">
-          <Clock className="size-3.5" />
-          {t('strategies.peakHours')}
-        </span>
-        <Tooltip text={t('strategies.peakHoursHint')}>
+        <span>{t('strategies.peakAdjust')}</span>
+        <Tooltip text={t('strategies.peakAdjustHint')}>
           <span className="cursor-help underline decoration-dotted underline-offset-2">?</span>
         </Tooltip>
-        {exempt && enabled && (
-          <span className="text-[11px] text-muted-foreground">{t('strategies.peakHoursExempt')}</span>
-        )}
       </label>
 
       {enabled && (
-        <div className="mt-2 inline-flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span>{t('strategies.peakWindow')}</span>
-          <Input
-            type="number"
-            min={0}
-            max={23}
-            value={startHour}
-            disabled={saving}
-            onChange={e => {
-              const v = e.target.valueAsNumber
-              setStartHour(Number.isNaN(v) ? 0 : v)
-              if (Number.isFinite(v) && v >= 0 && v <= 23) {
-                // Start/end stream as one window; persist both so the pair looks
-                // stable to the operator even before blur.
-                onSave({ startHour: v, endHour, timezone })
-              }
-            }}
-            className="w-16 px-2 py-1 text-xs"
-            aria-label={t('strategies.peakStartHour')}
-          />
-          <span>–</span>
-          <Input
-            type="number"
-            min={0}
-            max={23}
-            value={endHour}
-            disabled={saving}
-            onChange={e => {
-              const v = e.target.valueAsNumber
-              setEndHour(Number.isNaN(v) ? 0 : v)
-              if (Number.isFinite(v) && v >= 0 && v <= 23) {
-                onSave({ startHour, endHour: v, timezone })
-              }
-            }}
-            className="w-16 px-2 py-1 text-xs"
-            aria-label={t('strategies.peakEndHour')}
-          />
-          <Tooltip text={t('strategies.peakHoursWindowHint')}>
-            <span className="cursor-help underline decoration-dotted underline-offset-2">?</span>
-          </Tooltip>
-
+        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 pl-5.5 text-xs text-muted-foreground">
+          <span>{t('strategies.peakFrom')}</span>
           <select
-            value={timezone}
+            value={cfg.startHour}
             disabled={saving}
-            onChange={e => {
-              const tz = e.target.value
-              setTimezone(tz)
-              onSave({ startHour, endHour, timezone: tz })
-            }}
-            className="rounded-lg border bg-background px-2 py-1.5 text-xs text-foreground"
-            aria-label={t('strategies.peakTimezone')}
+            aria-label={t('strategies.peakFrom')}
+            onChange={e => onSave({ startHour: Number(e.target.value) })}
+            className="rounded-lg border bg-card px-1.5 py-0.5 tabular-nums outline-none focus:border-foreground/30"
           >
-            {zones.map(z => (
-              <option key={z} value={z}>{z}</option>
-            ))}
+            {HOURS.map(h => <option key={h} value={h}>{hourLabel(h)}</option>)}
           </select>
-
-          {!hoursValid && (
-            <span className="text-[11px] text-destructive">{t('strategies.peakHoursInvalid')}</span>
-          )}
+          <span>{t('strategies.peakTo')}</span>
+          <select
+            value={config.endHour}
+            disabled={saving}
+            aria-label={t('strategies.peakTo')}
+            onChange={e => onSave({ endHour: Number(e.target.value) })}
+            className="rounded-lg border bg-card px-1.5 py-0.5 tabular-nums outline-none focus:border-foreground/30"
+          >
+            {HOURS.map(h => <option key={h} value={h}>{hourLabel(h)}</option>)}
+          </select>
+          <span>{t('strategies.peakTimezoneLabel')}</span>
+          <input
+            value={tz}
+            disabled={saving}
+            aria-label={t('strategies.peakTimezoneLabel')}
+            onChange={e => setTz(e.target.value)}
+            onBlur={e => commitTimezone(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') commitTimezone((e.target as HTMLInputElement).value) }}
+            className={`w-40 rounded-lg border bg-card px-1.5 py-0.5 outline-none focus:border-foreground/30 ${tzError ? 'border-destructive' : ''}`}
+          />
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => {
+              const local = Intl.DateTimeFormat().resolvedOptions().timeZone
+              if (local) { setTz(local); commitTimezone(local) }
+            }}
+            className="underline decoration-dotted underline-offset-2 hover:text-foreground"
+          >
+            {t('strategies.peakUseBrowserTimezone')}
+          </button>
+          {tzError && <span className="text-destructive">{t('strategies.peakTimezoneInvalid')}</span>}
+          {exempt && <span className="basis-full text-muted-foreground/80">{t('strategies.peakExemptNote')}</span>}
         </div>
       )}
     </div>

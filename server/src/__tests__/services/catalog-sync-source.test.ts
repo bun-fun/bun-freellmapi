@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import type { Express } from 'express';
-import { createApp } from '../../app.js';
+import { createApp, type App } from '../../app.js';
 import { initDb, getDb } from '../../db/index.js';
 import { applyCatalog } from '../../services/catalog-sync.js';
 import { applyDeclarativeConfig } from '../../services/declarative-config.js';

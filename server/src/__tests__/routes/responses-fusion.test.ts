@@ -11,7 +11,6 @@ vi.mock('../../services/fusion.js', async (importOriginal) => {
   return { ...actual, runFusion: mockRunFusion };
 });
 
-import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getUnifiedApiKey } from '../../db/index.js';
 

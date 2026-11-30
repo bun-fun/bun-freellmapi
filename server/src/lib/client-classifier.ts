@@ -1,4 +1,3 @@
-import type { Request } from 'express';
 
 export const CLIENT_AGENTS = [
   'claude-code',

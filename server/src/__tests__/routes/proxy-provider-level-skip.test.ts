@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
-import type { Express } from 'express';
 
 // #788: a provider-level failure (5xx, timeout, dead socket) is about the
 // PROVIDER, not the key that happened to catch it. Failover used to burn one
@@ -33,7 +32,7 @@ vi.mock('../../services/health.js', () => ({
   markKeyHealthyFromRequest: mockMarkKeyHealthy,
 }));
 
-const { createApp } = await import('../../app.js');
+const { createApp, type App } = await import('../../app.js');
 const { initDb, getDb, getUnifiedApiKey } = await import('../../db/index.js');
 const { encrypt } = await import('../../lib/crypto.js');
 const { setRoutingStrategy } = await import('../../services/router.js');

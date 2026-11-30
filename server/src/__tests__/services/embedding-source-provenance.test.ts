@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest';
-import type { Express } from 'express';
-import { createApp } from '../../app.js';
+import { createApp, type App } from '../../app.js';
 import { initDb, getDb } from '../../db/index.js';
 import { up as embeddingProvenanceUp, down as embeddingProvenanceDown } from '../../db/migrations/20261118_000001_embedding_source_provenance.js';
 import { applyCatalog } from '../../services/catalog-sync.js';

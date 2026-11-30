@@ -8,7 +8,6 @@
 // code). The result is a SOFT preference: capability gates and the failover
 // chain are untouched, and `undefined` means "leave the preset weights alone".
 
-import type { Request } from 'express';
 import type { ChatMessage } from '@freellmapi/shared/types.js';
 import { contentToString } from './content.js';
 

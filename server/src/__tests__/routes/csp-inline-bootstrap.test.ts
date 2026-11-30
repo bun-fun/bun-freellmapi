@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Express } from 'express';
 import { createApp, INLINE_BOOTSTRAP_SHA } from '../../app.js';
 import { initDb } from '../../db/index.js';
 

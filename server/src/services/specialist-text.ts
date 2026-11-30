@@ -4,7 +4,6 @@ import { meterCloudflare, roughTokens } from './cloudflare-neurons.js';
 import { proxyFetch } from '../lib/proxy.js';
 import { tanodTranslate, tanodStatus } from '../providers/tanod.js';
 import { z } from 'zod';
-import type { Request, Response } from 'express';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 

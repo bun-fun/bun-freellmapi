@@ -1,5 +1,4 @@
 import { describe, it, expect, afterEach, beforeAll, vi } from 'vitest';
-import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getSetting, setSetting, getUnifiedApiKey } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';

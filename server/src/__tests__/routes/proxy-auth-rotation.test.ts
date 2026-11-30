@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
-import type { Express } from 'express';
 
 // Item 1 of the fallback hardening: an upstream 401 (invalid provider key) is
 // KEY-fatal, not request-fatal. Live-verified bug: it returned a 502
@@ -34,7 +33,7 @@ vi.mock('../../services/health.js', () => ({
   markKeyHealthyFromRequest: mockMarkKeyHealthy,
 }));
 
-const { createApp } = await import('../../app.js');
+const { createApp, type App } = await import('../../app.js');
 const { initDb, getDb, getUnifiedApiKey } = await import('../../db/index.js');
 const { encrypt } = await import('../../lib/crypto.js');
 const { setRoutingStrategy, getAllPenalties } = await import('../../services/router.js');

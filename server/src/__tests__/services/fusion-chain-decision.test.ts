@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import type { Request, Response } from 'express';
 import { initDb, getDb } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';
 import { clearAllCooldowns } from '../../services/ratelimit.js';
@@ -46,9 +45,9 @@ function seedHistory(modelId: string, latencyMs: number, ttfbMs: number): void {
 
 /** Run `fn` inside a request scope, optionally pre-tagged with a decision pick. */
 function inRequest<T>(strategy: 'smartest' | 'fastest' | undefined, fn: () => T): T {
-  const req = { headers: {}, ip: '127.0.0.1', socket: { remoteAddress: '127.0.0.1' } } as unknown as Request;
+  const req = { headers: {}, ip: '127.0.0.1', socket: { remoteAddress: '127.0.0.1' } } as any;
   let out!: T;
-  clientContextMiddleware(req, {} as Response, () => {
+  clientContextMiddleware(req, {}, () => {
     if (strategy) setRequestRoutingStrategy(strategy);
     out = fn();
   });

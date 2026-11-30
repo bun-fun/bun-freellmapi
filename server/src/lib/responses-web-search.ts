@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import type { Request, Response } from 'express';
 import {
   WEB_SEARCH_TOOL_NAME,
   WEB_SEARCH_FUNCTION_DESCRIPTION,

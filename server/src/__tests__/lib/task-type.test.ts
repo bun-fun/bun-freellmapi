@@ -1,11 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import type { Request } from 'express';
 import { parseTaskTypeHeader, deriveTaskType, resolveTaskType, TASK_TYPE_HEADER } from '../../lib/task-type.js';
 
-function reqWith(headerValue: string | undefined): Request {
+function reqWith(headerValue: string | undefined): any {
   const headers: Record<string, string | string[] | undefined> = {};
   if (headerValue !== undefined) headers[TASK_TYPE_HEADER] = headerValue;
-  return { headers } as unknown as Request;
+  return { headers } as unknown as any;
 }
 
 describe('parseTaskTypeHeader', () => {
@@ -27,7 +26,7 @@ describe('parseTaskTypeHeader', () => {
   });
 
   it('takes the first value of a repeated header', () => {
-    const req = { headers: { [TASK_TYPE_HEADER]: ['code', 'chat'] } } as unknown as Request;
+    const req = { headers: { [TASK_TYPE_HEADER]: ['code', 'chat'] } } as any;
     expect(parseTaskTypeHeader(req)).toBe('code');
   });
 });

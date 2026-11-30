@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest';
-import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb } from '../../db/index.js';
 import { proxyFetch } from '../../lib/proxy.js';

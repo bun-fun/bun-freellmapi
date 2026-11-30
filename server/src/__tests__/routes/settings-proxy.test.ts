@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
-import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { getSetting, initDb } from '../../db/index.js';
 import { mintDashboardToken } from '../helpers/auth.js';

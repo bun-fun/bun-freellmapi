@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import type { Request, Response } from 'express';
 import { runSearch, SearchError, searchAvailable } from '../services/search.js';
 
 // Shared plumbing for answering an agent's built-in web search from the

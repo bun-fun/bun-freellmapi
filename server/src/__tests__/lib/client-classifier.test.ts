@@ -1,12 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { Request } from 'express';
 import { classifyClientAgent } from '../../lib/client-classifier.js';
 
-function request(path: string, headers: Record<string, string> = {}): Request {
+function request(path: string, headers: Record<string, string> = {}): any {
   return {
     originalUrl: path,
     headers,
-  } as unknown as Request;
+  } as any;
 }
 
 describe('client agent classification', () => {

@@ -2,6 +2,7 @@ import { getDb } from '../../db/index.js';
 import { jsonResponse, parseJson } from '../../lib/json.js';
 import { authenticateRequest } from '../../lib/auth.js';
 import crypto from 'crypto';
+import { hashPassword, verifyPassword } from '../../lib/password.js';
 
 export async function authRoute(req: Request, url: URL): Promise<Response> {
   const path = url.pathname;
@@ -54,7 +55,7 @@ export async function authRoute(req: Request, url: URL): Promise<Response> {
       }
 
       const db = getDb();
-      const lookup = db.prepare('SELECT id, email, password_hash, salt FROM users WHERE email = ?');
+      const lookup = db.prepare('SELECT id, email, password_hash FROM users WHERE email = ?');
       let user = lookup.get(identifier) as any;
       if (!user && !identifier.includes('@')) {
         // "admin" → the auto-provisioned admin@example.com row. Exact matches
@@ -62,12 +63,7 @@ export async function authRoute(req: Request, url: URL): Promise<Response> {
         user = lookup.get(`${identifier.toLowerCase()}@example.com`) as any;
       }
 
-      if (!user || !user.salt) {
-        return jsonResponse({ error: { message: 'Invalid email or password', type: 'authentication_error' } }, 401);
-      }
-
-      const derived = crypto.pbkdf2Sync(password, user.salt, 100000, 64, 'sha512').toString('hex');
-      if (derived !== user.password_hash) {
+      if (!user || !verifyPassword(password, user.password_hash)) {
         return jsonResponse({ error: { message: 'Invalid email or password', type: 'authentication_error' } }, 401);
       }
 
@@ -110,9 +106,7 @@ export async function authRoute(req: Request, url: URL): Promise<Response> {
         return jsonResponse({ error: { message: 'Password must be at least 8 characters' } }, 400);
       }
 
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
-      db.prepare('INSERT INTO users (email, password_hash, salt) VALUES (?, ?, ?)').run(email, hash, salt);
+      db.prepare('INSERT INTO users (email, password_hash) VALUES (?, ?)').run(email, hashPassword(password));
 
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -121,6 +115,18 @@ export async function authRoute(req: Request, url: URL): Promise<Response> {
       db.prepare('INSERT INTO sessions (user_id, token_hash, expires_at_ms, created_at) VALUES (?, ?, ?, ?)').run(
         userRow.id, tokenHash, expiresAtMs, new Date().toISOString()
       );
+
+      // First-run setup is the only way this endpoint answers — the users table
+      // is empty — so this is the single dashboard account. Print its credentials
+      // to the console so the operator can find them, because the dashboard sends
+      // no other notification for a first account created from another machine.
+      // The password is printable once, while the call still has it in plaintext.
+      // "Username" is no longer case-insensitive on the login form, so spell this
+      // row's address exactly as it appears here.
+      console.log(`\n  Dashboard account created:`);
+      console.log(`  Username: ${email}`);
+      console.log(`  Password: ${password}`);
+      console.log(`  Log in at ${req.headers.get('host') ?? 'localhost:3001'}\n`);
 
       return jsonResponse({ token: rawToken, email }, 201);
     } catch (err: any) {
@@ -167,16 +173,13 @@ export async function authRoute(req: Request, url: URL): Promise<Response> {
       }
 
       const db = getDb();
-      const user = db.prepare('SELECT id, password_hash, salt FROM users WHERE id = ?').get(auth.user.id) as any;
+      const user = db.prepare('SELECT id, password_hash FROM users WHERE id = ?').get(auth.user.id) as any;
 
-      const derived = crypto.pbkdf2Sync(currentPassword, user.salt, 100000, 64, 'sha512').toString('hex');
-      if (derived !== user.password_hash) {
+      if (!verifyPassword(currentPassword, user.password_hash)) {
         return jsonResponse({ error: { message: 'Current password is incorrect', type: 'invalid_password' } }, 403);
       }
 
-      const newSalt = crypto.randomBytes(16).toString('hex');
-      const newHash = crypto.pbkdf2Sync(newPassword, newSalt, 100000, 64, 'sha512').toString('hex');
-      db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').run(newHash, newSalt, auth.user.id);
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), auth.user.id);
 
       // Invalidate all other sessions (keep the current one)
       const authHeader = req.headers.get('Authorization');

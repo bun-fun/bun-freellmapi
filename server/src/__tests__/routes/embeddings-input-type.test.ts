@@ -8,7 +8,6 @@
 // the contract the request path will speak, the choice is stored, and it
 // survives a re-submit that stays silent about it.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb } from '../../db/index.js';
 import { mintDashboardToken, isGatedApiPath } from '../helpers/auth.js';

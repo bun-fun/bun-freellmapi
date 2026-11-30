@@ -1,20 +1,19 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { NextFunction, Request, Response } from 'express';
-import { clientContextMiddleware, getClientContext } from '../../lib/client-context.js';
+import { getClientContext } from '../../lib/client-context.js';
 
 // Minimal fake req: the middleware only touches headers, socket, and req.ip.
 // `ip` is what Express resolves from the socket peer address (or from the
 // X-Forwarded-For chain when `trust proxy` is enabled) — the middleware reads
 // req.ip rather than re-implementing the trust chain itself (#1024).
-function fakeReq(headers: Record<string, string | string[]>, remoteAddress?: string, ip?: string): Request {
-  return { headers, socket: { remoteAddress }, ip } as unknown as Request;
+function fakeReq(headers: Record<string, string | string[]>, remoteAddress?: string, ip?: string): any {
+  return { headers, socket: { remoteAddress }, ip } as any;
 }
 
 // Run the middleware and capture the context visible to downstream code
 // (i.e. what logRequest would read inside the request's async scope).
-function contextFor(req: Request): ReturnType<typeof getClientContext> {
+function contextFor(req: any): ReturnType<typeof getClientContext> {
   let seen = getClientContext();
-  clientContextMiddleware(req, {} as Response, (() => { seen = getClientContext(); }) as NextFunction);
+  clientContextMiddleware(req, {}, () => { seen = getClientContext(); });
   return seen;
 }
 

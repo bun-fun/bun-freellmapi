@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import { getDb } from '../../db/index.js';
 import { encrypt, decrypt, maskKey } from '../../lib/crypto.js';
 import { jsonResponse } from '../../lib/json.js';
@@ -15,30 +14,34 @@ import { registerCustomChatModels, registerCustomModels, type CustomModelEntry }
 import { registerCustomMediaModel } from '../../services/custom-media-register.js';
 import { probeEmbeddingDimensions, registerCustomEmbeddingModel } from '../../services/embeddings.js';
 import { parseKeysFromFile, stripTrailingCommas, stripJsoncComments } from '../../lib/key-parser.js';
-
-// PBKDF2 password verification — must match the Bun fork's auth.ts / db/index.ts
-// which stores password_hash as a plain hex PBKDF2 digest and salt in a
-// separate column. (Not scrypt like lib/password.ts — that's the upstream
-// format and doesn't match this fork's users table.)
-function verifyDashboardPassword(password: string, storedHash: string, salt: string): boolean {
-  const derived = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
-  // Constant-time compare to avoid timing side-channels.
-  if (derived.length !== storedHash.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(derived, 'hex'), Buffer.from(storedHash, 'hex'));
-}
+import { verifyPassword } from '../../lib/password.js';
 
 const PLATFORMS = [
   'google', 'groq', 'cerebras', 'sambanova', 'bai', 'nvidia', 'mistral',
-  'openrouter', 'github', 'cohere', 'cloudflare', 'zhipu',
+  'openrouter', 'cohere', 'cloudflare', 'zhipu',
   'ollama', 'kilo', 'pollinations', 'llm7', 'huggingface',
   'opencode', 'ovh', 'agnes', 'reka', 'siliconflow',
   'routeway', 'bazaarlink', 'ainative', 'aion', 'requesty', 'radeon',
   'navy', 'nara', 'sealion', 'anyapi', 'orcarouter', 'unorouter', 'xkiro', 'modelscope',
   'qianfan', 'volcengine', 'longcat', 'xfyun', 'aihorde',
+  // Web-search platforms (#1174): keys stored like any other platform, but they
+  // never serve chat. Mirrors SEARCH_PLATFORMS in shared/types.ts and the
+  // client's SEARCH_PROVIDERS picker — both lists are addable here.
+  'tavily', 'exa', 'firecrawl', 'linkup', 'parallel',
+  'serpsearch', 'keenable', 'brave', 'outcrawl', 'tinyfish',
   // Dedicated adapter subclasses registered in providers/index.ts. Every one
   // is addable through the dashboard, so it must be in this enum.
   'sail', 'aclide', 'electronhub', 'experiential', 'router9', 'septor', 'clod',
   'speechify', 'blaze', 'lucidity', 'airforce', 'dreamprompting', 'waterfall', 'logfare',
+  // OpenAI-compatible gateways and shared-credit hosts registered in
+  // providers/index.ts: the Keys page lists them but they were missing from
+  // this allowlist, which rejected their key with a validation error.
+  'speka', 'kenari', 'kiosapi', 'beatapi', 'halx', 'aisense', 'classifierdev',
+  'tanod', 'nutrient', 'apinex', 'onomeo', 'iteracompute', 'typhoon', 'plugsky',
+  'inferbase', 'simplellm', 'llmtr', 'gizmo', 'blockrun', 'moondream', 'jamai',
+  'nabh', 'zro', 'novai', 'varosity', 'speechflow', 'meldport', 'rime',
+  'typecast', 'cartesia', 'silvr', 'freetts', 'freeai', 'freeinference',
+  'freemodel', 'puter', 'powertokens', 'cheapllm', 'llmkiwi', 'tokenreply',
   'custom',
 ] as const;
 
@@ -587,11 +590,10 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
     }
 
     // Re-verify the password against the first user account (single-user system).
-    // Uses PBKDF2 to match the Bun fork's password storage format (salt is a
-    // separate column, hash is a plain hex digest — not scrypt$...$...).
+    // Verified against the scrypt hash stored in the password_hash column.
     const db = getDb();
-    const user = db.prepare('SELECT id, password_hash, salt FROM users LIMIT 1').get() as { id: number; password_hash: string; salt: string } | undefined;
-    if (!user || !user.salt || !verifyDashboardPassword(password, user.password_hash, user.salt)) {
+    const user = db.prepare('SELECT id, password_hash FROM users LIMIT 1').get() as { id: number; password_hash: string } | undefined;
+    if (!user || !verifyPassword(password, user.password_hash)) {
       return jsonResponse({ error: { message: 'Password verification failed', type: 'authentication_error' } }, 403);
     }
 
@@ -1003,8 +1005,8 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
       return jsonResponse({ error: { message: 'Password verification required to reveal a key', type: 'authentication_error' } }, 403);
     }
     const db = getDb();
-    const user = db.prepare('SELECT id, password_hash, salt FROM users LIMIT 1').get() as { id: number; password_hash: string; salt: string } | undefined;
-    if (!user || !user.salt || !verifyDashboardPassword(password, user.password_hash, user.salt)) {
+    const user = db.prepare('SELECT id, password_hash FROM users LIMIT 1').get() as { id: number; password_hash: string } | undefined;
+    if (!user || !verifyPassword(password, user.password_hash)) {
       return jsonResponse({ error: { message: 'Password verification required to reveal a key', type: 'authentication_error' } }, 403);
     }
 

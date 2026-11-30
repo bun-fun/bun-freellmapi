@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import type { Express } from 'express';
-import { createApp } from '../../app.js';
+import { createApp, type App } from '../../app.js';
 import { initDb, getDb } from '../../db/index.js';
 import { mintDashboardToken, isGatedApiPath } from '../helpers/auth.js';
 import { encrypt } from '../../lib/crypto.js';

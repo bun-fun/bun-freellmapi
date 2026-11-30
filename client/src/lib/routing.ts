@@ -83,6 +83,20 @@ export type KeySelectionStrategy = 'auto' | 'least-remaining'
 
 export type RoutingWeights = { reliability: number; speed: number; intelligence: number }
 
+/** Peak-hours config as the server persists it (PUT /api/fallback/routing
+ *  `peakHours` patch): the window is [startHour, endHour) in `timezone` — end
+ *  may be < start, spanning midnight — with the adjustment on/off. Mirrors
+ *  `PeakHoursConfig` in server/src/services/scoring.ts. */
+export interface PeakHoursConfig {
+  enabled: boolean
+  startHour: number
+  endHour: number
+  timezone: string
+}
+
+/** Patch shape sent back to the server (every field optional). */
+export type PeakHoursPatch = Partial<PeakHoursConfig>
+
 /** Presets the peak-hours adjustment (#760) leaves alone: they already sit at
  *  the two ends of the speed↔reliability axis, so reweighting them would make
  *  one preset behave like another the user could have picked. Kept in sync with
@@ -110,15 +124,14 @@ export interface RoutingData {
    *  be tried so they build reliability/speed data (#685 follow-up). Required:
    *  the server always sends it, and the checkbox renders straight from it. */
   exploreEnabled: boolean
-  /** Peak-hours adjustment (#760): opt-in, off by default. `peakAdjusted` says
-   *  whether `weights` above is the raw preset or a peak-hours variant of it —
-   *  the weight summary is labelled from that flag so the numbers never change
-   *  under the operator without an explanation. */
-  peakHoursAdjust: boolean
-  peakStartHour: number
-  peakEndHour: number
-  /** IANA timezone the peak window is read in (default 'UTC'). */
-  peakTimezone: string
+  /** Peak-hours adjustment (#760): the full config the server persists — the
+   *  window is [startHour, endHour) read in `timezone`, with `enabled` saying
+   *  whether it's active. `peakAdjusted` says whether `weights` above is the
+   *  raw preset or a peak-hours variant of it — the weight summary is labelled
+   *  from that flag so the numbers never change under the operator without an
+   *  explanation. Optional so a partial mock (or a pre-peak-hours server)
+   *  still renders: the control falls back to its own defaults when absent. */
+  peakHours?: PeakHoursConfig
   peakAdjusted: boolean
   /** Key-selection policy (#919). Required for the same reason as
    *  exploreEnabled: the picker renders straight from GET /routing. */

@@ -1,5 +1,4 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Express } from 'express';
 
 // Fails the first thing `runInboundChat` awaits, so the handler promise
 // rejects AFTER the synchronous part of the Express handler has returned —
@@ -17,7 +16,7 @@ vi.mock('../../lib/image-normalize.js', async (importOriginal) => {
   };
 });
 
-const { createApp } = await import('../../app.js');
+const { createApp, type App } = await import('../../app.js');
 const { getDb, getUnifiedApiKey, initDb, setSetting } = await import('../../db/index.js');
 const { encrypt } = await import('../../lib/crypto.js');
 
