@@ -20,6 +20,7 @@ import { logRequest } from '../../lib/request-log.js';
 import { sanitizeProviderErrorMessage } from '../../lib/error-redaction.js';
 import { isUpstreamClassificationOutput } from '../../lib/error-classify.js';
 import { resolveAnthropicModel } from '../../services/anthropic-map.js';
+import { runFusion, isFusionModel as fusionIsModel, FusionError, type FusionResult } from '../../services/fusion.js';
 import { isUnifyEnabled, getModelGroups, resolveRequestedIdForDispatch } from '../../services/model-groups.js';
 import { z } from 'zod';
 import type { ReasoningEffort } from '../../lib/sampling-params.js';
@@ -101,6 +102,18 @@ interface AnthropicTextBlock { type: 'text'; text: string }
 interface AnthropicToolUseBlock { type: 'tool_use'; id: string; name: string; input: unknown; thought_signature?: string }
 interface AnthropicThinkingBlock { type: 'thinking'; thinking: string; signature: string }
 type AnthropicResponseBlock = AnthropicTextBlock | AnthropicToolUseBlock | AnthropicThinkingBlock;
+
+interface AnthropicResponse {
+  id: string;
+  type: 'message';
+  role: 'assistant';
+  model: string;
+  content: AnthropicResponseBlock[];
+  stop_reason: AnthropicStopReason;
+  stop_sequence: string | null;
+  usage: { input_tokens: number; output_tokens: number };
+  x_fusion?: { routedVia: string };
+}
 
 // ── Request translation: Anthropic → internal (OpenAI-shaped) ───────────────
 function flattenSystem(system: AnthropicRequest['system']): string {
@@ -347,7 +360,7 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
 
   const parsed = messagesSchema.safeParse(body);
   if (!parsed.success) {
-    const detail = parsed.error.errors
+    const detail = parsed.error.issues
       .map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message))
       .slice(0, 5).join(', ');
     return new Response(JSON.stringify({
@@ -357,7 +370,8 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
   }
 
   const reqData = parsed.data;
-  const isFusionModel = requestedModel === 'fusion';
+  const requestedModel = reqData.model ?? 'auto';
+  const isFusionModel = fusionIsModel(requestedModel);
   const routedModel = isFusionModel ? 'fusion' : (reqData.model?.startsWith('claude/')
     ? reqData.model.slice('claude/'.length)
     : reqData.model);
@@ -414,18 +428,57 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
   }
   if (preferredModel == null) preferredModel = undefined;
 
-  // Handle fusion model
+  // Handle fusion model — the panel fans out and synthesizes before the normal
+  // fallback loop, so run it first and skip the loop when it settles. A
+  // FusionError (no usable panel, required tool call never returned, ...) maps
+  // onto the same Anthropic error envelope the loop's exhaustion paths use.
   let fusionResult: FusionResult | null = null;
   if (isFusionModel) {
-    const config = reqData.fusion || {};
-    fusionResult = await runFusion({
-      messages,
-      config,
-      options: completionOpts,
-      estimatedTokens,
-    });
+    const config = (reqData as any).fusion || {};
+    try {
+      fusionResult = await runFusion({
+        messages,
+        config,
+        options: completionOpts,
+        estimatedTokens: estimatedInputTokens,
+        vision: hasImage,
+      });
+    } catch (err) {
+      const fe = err instanceof FusionError ? err : new FusionError(
+        `Fusion failed: ${err instanceof Error ? err.message : String(err)}`,
+        502,
+      );
+      return new Response(JSON.stringify({
+        type: 'error',
+        error: {
+          type: anthropicExhaustionType(fe.status === 413 ? 'context_too_large' : fe.status === 429 ? 'rate_limit' : 'unavailable'),
+          message: fe.message,
+          ...(fe.code ? { code: fe.code } : {}),
+        },
+      }), {
+        status: fe.status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     preferredModel = undefined;
   }
+
+  if (fusionResult) {
+    if (stream) {
+      return fusionStreamingResponse(fusionResult, requestedModel, estimatedInputTokens);
+    }
+    const resp = new Response(JSON.stringify(convertFusionToAnthropic(fusionResult, requestedModel)), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Routed-Via': fusionResult.routedVia,
+      },
+    });
+    return resp;
+  }
+
+  // ── Shared fallback loop hooks ──────────────────────────────────────────
+  const state = newFallbackState();
   let finalResponse: Response | null = null;
   const finalResponseRef = { value: null as Response | null };
   const attemptLog: AttemptRecord[] = [];
@@ -524,12 +577,102 @@ export async function anthropicRoute(req: Request, _url: URL): Promise<Response>
 
   await runFallbackLoop(hooks);
 
-  if (fusionResult) {
-    const anthropicResponse = convertFusionToAnthropic(fusionResult);
-    return new Response(JSON.stringify(anthropicResponse), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  }
   const resp = finalResponseRef.value ?? finalResponse;
   return resp ?? new Response('Internal error', { status: 500 });
+}
+
+// ── Fusion streaming response ───────────────────────────────────────────
+// A fused judge's answer is fully buffered by runFusion (the panel and judge
+// complete before the result is returned), so a streamed /v1/messages fusion
+// request emits the Anthropic SSE sequence in one shot: message_start, the
+// content blocks, message_delta, message_stop.
+function fusionStreamingResponse(
+  fusionResult: FusionResult,
+  requestedModel: string,
+  estimatedInputTokens: number,
+): Response {
+  const anthropicResponse = convertFusionToAnthropic(fusionResult, requestedModel);
+  const chunks: Uint8Array[] = [];
+  const encoder = new TextEncoder();
+  const writeSse = (event: string, data: unknown) => {
+    chunks.push(encoder.encode(`event: ${event}\n`));
+    chunks.push(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+  };
+
+  writeSse('message_start', {
+    type: 'message_start',
+    message: {
+      id: anthropicResponse.id,
+      type: 'message',
+      role: 'assistant',
+      model: requestedModel,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: estimatedInputTokens, output_tokens: 0 },
+    },
+  });
+
+  let nextIndex = 0;
+  for (const block of anthropicResponse.content) {
+    if (block.type === 'text') {
+      const idx = nextIndex++;
+      writeSse('content_block_start', {
+        type: 'content_block_start', index: idx,
+        content_block: { type: 'text', text: '' },
+      });
+      writeSse('content_block_delta', {
+        type: 'content_block_delta', index: idx,
+        delta: { type: 'text_delta', text: block.text },
+      });
+      writeSse('content_block_stop', { type: 'content_block_stop', index: idx });
+    } else if (block.type === 'tool_use') {
+      const idx = nextIndex++;
+      writeSse('content_block_start', {
+        type: 'content_block_start', index: idx,
+        content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} },
+      });
+      writeSse('content_block_delta', {
+        type: 'content_block_delta', index: idx,
+        delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) },
+      });
+      writeSse('content_block_stop', { type: 'content_block_stop', index: idx });
+    } else if (block.type === 'thinking') {
+      const idx = nextIndex++;
+      writeSse('content_block_start', {
+        type: 'content_block_start', index: idx,
+        content_block: { type: 'thinking', thinking: '' },
+      });
+      writeSse('content_block_delta', {
+        type: 'content_block_delta', index: idx,
+        delta: { type: 'thinking_delta', thinking: block.thinking },
+      });
+      writeSse('content_block_stop', { type: 'content_block_stop', index: idx });
+    }
+  }
+
+  writeSse('message_delta', {
+    type: 'message_delta',
+    delta: { stop_reason: anthropicResponse.stop_reason, stop_sequence: null },
+    usage: { output_tokens: anthropicResponse.usage.output_tokens },
+  });
+  writeSse('message_stop', { type: 'message_stop' });
+
+  const body = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+
+  return new Response(body, {
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+      'X-Routed-Via': fusionResult.routedVia,
+    },
+  });
 }
 
 /** Map the shared exhaustion kind onto an Anthropic-shaped error type. */
@@ -834,18 +977,24 @@ export async function anthropicCountTokensRoute(req: Request, _url: URL): Promis
     input_tokens: estimateTokens(messages),
   }), { headers: { 'Content-Type': 'application/json' } });
 }
-function convertFusionToAnthropic(fusionResult: FusionResult): AnthropicResponse {
+function convertFusionToAnthropic(fusionResult: FusionResult, requestedModel: string): AnthropicResponse {
   const { response, routedVia } = fusionResult;
   const { choices, usage } = response;
   const message = choices[0].message;
   const content = toAnthropicContent(message);
-  const stopReason = mapStopReason(choices[0].finish_reason, message.tool_calls?.length > 0);
+  const stopReason = mapStopReason(choices[0].finish_reason, (message.tool_calls?.length ?? 0) > 0);
   return {
+    id: newMessageId(),
     type: 'message',
     role: 'assistant',
+    model: requestedModel,
     content,
     stop_reason: stopReason,
-    usage,
+    stop_sequence: null,
+    usage: {
+      input_tokens: usage?.prompt_tokens ?? 0,
+      output_tokens: usage?.completion_tokens ?? 0,
+    },
     x_fusion: { routedVia },
   };
 }
