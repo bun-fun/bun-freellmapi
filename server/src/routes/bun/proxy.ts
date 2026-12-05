@@ -17,6 +17,7 @@ import {
   lookupIdempotencyReplay, storeIdempotencyResult,
 } from '../../services/idempotency.js';
 import { z } from 'zod';
+import { getModelGroups } from '../../services/model-groups.js';
 
 // Sticky sessions
 const stickySessionMap = new Map<string, { modelDbId: number; lastUsed: number }>();
@@ -152,20 +153,28 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
 
   // OpenAI-compatible /models endpoint
   if (path === '/v1/models' && req.method === 'GET') {
-    const db = getDb();
-    const models = db.prepare(
-      'SELECT platform, model_id, display_name, context_window FROM models WHERE enabled = 1 ORDER BY intelligence_rank'
-    ).all() as any[];
-    return new Response(JSON.stringify({
-      object: 'list',
-      data: models.map(m => ({
-        id: m.model_id,
+    const modelGroups = getModelGroups();
+    // Collapse same logical model across providers into one canonical entry.
+    // E.g. "Test Unify Model" offered by Groq + Cerebras → one row named
+    // "test-unify-model" with owned_by='freellmapi'; raw per-provider ids are
+    // hidden when unification is on (it always is; the on/off toggle was removed).
+    const canonical: Record<string, any> = {};
+    for (const g of modelGroups) {
+      // Only show the canonical id + name; hide raw per-provider ids.
+      canonical[g.canonicalId] = {
+        id: g.canonicalId,
         object: 'model',
         created: 0,
-        owned_by: m.platform,
-        name: m.display_name,
-        context_window: m.context_window,
-      })),
+        owned_by: 'freellmapi',
+        name: g.groupLabel,
+      };
+    }
+    // Build a flat list from the canonical map, so callers get exactly one row
+    // per logical model — even when the catalog has N rows for N providers.
+    const data = Object.values(canonical);
+    return new Response(JSON.stringify({
+      object: 'list',
+      data,
     }), { headers: { 'Content-Type': 'application/json' } });
   }
 
