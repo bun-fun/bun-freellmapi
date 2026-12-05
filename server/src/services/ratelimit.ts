@@ -68,6 +68,18 @@ function dailyWindowMs(platform: string, now: number): number {
   return platform === 'google' ? now - pacificMidnight(now) : DAY;
 }
 
+/** SQL condition (and its params) for "this rate_limit_usage row is inside its
+ *  platform's current daily window", for grouped scans that read many
+ *  platforms at once. It must match dailyWindowMs: the dashboard badge and the
+ *  routing guardrail read through it, and a sliding day there kept showing a
+ *  Gemini model as spent for hours after Google had reset (#2166). */
+export function dailyWindowSql(now: number): { sql: string; params: number[] } {
+  return {
+    sql: "created_at_ms > CASE WHEN platform = 'google' THEN ? ELSE ? END",
+    params: [now - dailyWindowMs('google', now), now - DAY],
+  };
+}
+
 function withDb<T>(fn: (db: RateLimitDb) => T): T | undefined {
   try {
     return fn(getDb());

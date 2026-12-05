@@ -7,6 +7,15 @@ import { recordRequest, recordTokens, setCooldown } from '../../services/ratelim
 import { getDb, getUnifiedApiKey } from '../../db/index.js';
 import { contentToString, truncateMessagesForGithub } from '../../lib/content.js';
 import { isUpstreamClassificationOutput, isRetryableError } from '../../lib/error-classify.js';
+import {
+  parseCacheDirective, cacheActive, isCacheableTemperature, computeCacheKey,
+  getCachedResponse, storeCachedResponse,
+  getCachedStreamResponse, storeCachedStreamResponse, STREAM_CACHE_MAX_BYTES,
+} from '../../services/cache.js';
+import {
+  normalizeIdempotencyKey, hashIdempotencyKey, computeIdempotencyFingerprint,
+  lookupIdempotencyReplay, storeIdempotencyResult,
+} from '../../services/idempotency.js';
 import { z } from 'zod';
 
 // Sticky sessions
@@ -231,6 +240,119 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
     }, 0);
     const estimatedTotal = estimatedInputTokens + (max_tokens ?? 1000);
 
+    // ── Response cache (services/cache.ts) ────────────────────────────────
+    // Opt-in exact-match cache: an identical earlier request is replayed from an
+    // in-memory LRU without spending any provider quota, and the savings are
+    // worth the extra hop because every saved call is one fewer 429.
+    //
+    // Computed here, after message + sampling-param normalization but BEFORE any
+    // routing/session work, so a hit short-circuits the whole pipeline. A
+    // cacheable temperature is required (a hot request asks for variety); a
+    // per-request `X-FreeLLM-Cache` header forces or bypasses either way.
+    const cacheDirective = parseCacheDirective(
+      req.headers.get('x-freellm-cache') ?? undefined,
+      req.headers.get('cache-control') ?? undefined,
+    );
+    const cacheKey = (cacheActive(cacheDirective) && isCacheableTemperature(temperature))
+      ? computeCacheKey({
+        model: requestedModel, messages, temperature, top_p, max_tokens,
+        tools, tool_choice, parallel_tool_calls, stop: body.stop,
+        // The knobs below are NOT in chatCompletionSchema, so zod strips them
+        // from parsed.data — read them off the raw body. They still change what
+        // answer the client is asking for (worst case otherwise: a
+        // response_format json_object request gets a cached plain-text reply),
+        // so requests differing only in one of them must never collide.
+        response_format: body.response_format,
+        n: body.n,
+        seed: body.seed,
+        top_k: body.top_k,
+        min_p: body.min_p,
+        presence_penalty: body.presence_penalty,
+        frequency_penalty: body.frequency_penalty,
+        repetition_penalty: body.repetition_penalty,
+        logit_bias: body.logit_bias,
+        logprobs: body.logprobs,
+        top_logprobs: body.top_logprobs,
+      })
+      : null;
+
+    if (cacheKey) {
+      if (stream) {
+        // A streaming hit replays the captured SSE sequence verbatim — same
+        // zero-quota rationale as a JSON hit, with first-byte semantics kept
+        // (the frames carry the leading content chunks, so the first token
+        // arrives immediately).
+        const streamHit = getCachedStreamResponse(cacheKey);
+        if (streamHit) {
+          return new Response(streamHit.sse, { headers: {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Routed-Via': 'cache',
+            'X-FreeLLM-Cache': 'HIT',
+          } });
+        }
+      } else {
+        // A hit consumes NO provider quota, so recordRequest/recordTokens are
+        // skipped and the reply is not re-logged as provider usage; the savings
+        // are reported separately by GET /api/cache/stats.
+        const hit = getCachedResponse(cacheKey);
+        if (hit) {
+          return new Response(JSON.stringify(hit.body), { headers: {
+            'Content-Type': 'application/json',
+            'X-Routed-Via': 'cache',
+            'X-FreeLLM-Cache': 'HIT',
+          } });
+        }
+      }
+    }
+
+    // ── Idempotency-Key (services/idempotency.ts) ──────────────────────────
+    // Optional caller-scoped dedup for NON-streaming requests: a client that
+    // times out and retries with the same Idempotency-Key gets the ORIGINAL
+    // response replayed (zero provider cost) instead of burning a second
+    // free-tier slot. Only a SHA-256 hash of the key is stored, and the request
+    // fingerprint is bound to it, so reusing a key with different content is a
+    // 409 conflict rather than a silent wrong answer. Streaming always bypasses
+    // (like the response cache) — a stream cannot be replayed as a unit, and the
+    // open connection is itself the retry signal.
+    const idemKeyRaw = req.headers.get('idempotency-key') ?? req.headers.get('Idempotency-Key') ?? undefined;
+    const idemKey = !stream ? normalizeIdempotencyKey(idemKeyRaw) : null;
+    const idemFingerprint = idemKey
+      ? computeIdempotencyFingerprint({
+        model: requestedModel, messages, temperature, top_p, max_tokens,
+        tools, tool_choice,
+        generationOptions: {
+          stop: body.stop, parallel_tool_calls,
+          response_format: body.response_format, n: body.n, seed: body.seed,
+          top_k: body.top_k, min_p: body.min_p,
+        },
+      })
+      : null;
+    if (idemKey && idemFingerprint) {
+      const keyHash = hashIdempotencyKey(idemKey);
+      const claim = lookupIdempotencyReplay(keyHash, idemFingerprint);
+      if (claim.kind === 'replay') {
+        // Replay consumes NO provider quota — same zero-cost rationale as a
+        // cache hit, so request/usage bookkeeping is skipped here too.
+        return new Response(JSON.stringify(claim.body), {
+          status: claim.status,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Routed-Via': 'idempotency',
+            'X-FreeLLM-Cache': 'OFF',
+          },
+        });
+      }
+      if (claim.kind === 'conflict') {
+        return new Response(JSON.stringify({
+          error: { message: 'idempotency_key_conflict', type: 'invalid_request_error' },
+        }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+      }
+      // kind === 'miss': no prior claim (or it expired) — proceed normally and
+      // persist the result on success below.
+    }
+
     // Determine model
     let preferredModel: number | undefined;
     if (requestedModel) {
@@ -318,6 +440,28 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
           let usageChunk: any = null;
           let lastMeta: any = {};
           let firstConsumed = false;
+          let finishReason: string | null = null;
+          // Every `data: ...` frame the client sees, captured for a possible
+          // streaming cache store on success (exact SSE replay on a later hit).
+          // Collected ONLY when this request is actually cacheable: with the
+          // cache off — the default — a stream must retain nothing, so the
+          // buffer stays null and every frame is written straight through.
+          const streamFrames: string[] | null = cacheKey ? [] : null;
+          let streamFrameBytes = 0;
+          // Flipped off once the answer outgrows what is worth holding (or the
+          // turn breaks), dropping the buffer so an over-budget or unfinished
+          // stream is never stored.
+          let streamCacheable = cacheKey !== null;
+          const collectFrame = (frame: string) => {
+            if (!streamCacheable || !streamFrames) return;
+            streamFrameBytes += Buffer.byteLength(frame);
+            if (streamFrameBytes > STREAM_CACHE_MAX_BYTES) {
+              streamCacheable = false;
+              streamFrames.length = 0;
+              return;
+            }
+            streamFrames.push(frame);
+          };
           const nextChunk = async (): Promise<{ value: ChatCompletionChunk; done: boolean }> => {
             if (!firstConsumed) {
               firstConsumed = true;
@@ -341,8 +485,7 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
                   if (includeUsage && !usageChunk) {
                     const promptTokens = estimatedInputTokens;
                     const completionTokens = totalOutputTokens;
-                    const injected = new TextEncoder().encode(
-                      `data: ${JSON.stringify({
+                    const injectedFrame = `data: ${JSON.stringify({
                         id: lastMeta.id ?? `chatcmpl-${Date.now()}`,
                         object: 'chat.completion.chunk',
                         created: lastMeta.created ?? Math.floor(Date.now() / 1000),
@@ -354,12 +497,13 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
                           total_tokens: promptTokens + completionTokens,
                           estimated: true,
                         },
-                      })}\n\n`,
-                    );
-                    controller.enqueue(injected);
+                      })}\n\n`;
+                    collectFrame(injectedFrame);
+                    controller.enqueue(new TextEncoder().encode(injectedFrame));
                   }
-                  const doneChunk = new TextEncoder().encode('data: [DONE]\n\n');
-                  controller.enqueue(doneChunk);
+                  const doneFrame = 'data: [DONE]\n\n';
+                  collectFrame(doneFrame);
+                  controller.enqueue(new TextEncoder().encode(doneFrame));
                   controller.close();
                   recordTokens(route.platform, route.modelId, route.keyId, estimatedInputTokens + totalOutputTokens);
                   recordSuccess(route.modelDbId);
@@ -368,6 +512,23 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
                     route.platform, route.modelId, 'success',
                     estimatedInputTokens, totalOutputTokens, Date.now() - start, null
                   );
+                  // Cache the freshly-generated SSE sequence so an identical later
+                  // stream request is replayed without spending another
+                  // free-tier slot. A truncated turn (finish 'length') is NOT
+                  // cached — replaying a cut-off answer would be worse than
+                  // regenerating — and neither is one that outgrew the buffer
+                  // ceiling. A stream that broke mid-flight never reaches here
+                  // (the catch below owns that path and drops the buffer).
+                  if (cacheKey && streamFrames && streamCacheable && finishReason !== 'length') {
+                    storeCachedStreamResponse(cacheKey, {
+                      frames: streamFrames,
+                      platform: route.platform,
+                      modelId: route.modelId,
+                      keyId: route.keyId,
+                      promptTokens: estimatedInputTokens,
+                      completionTokens: totalOutputTokens,
+                    });
+                  }
                   return;
                 }
                 const chunk = value;
@@ -377,10 +538,24 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
                 if (chunk.id) lastMeta.id = chunk.id;
                 if (chunk.created !== undefined) lastMeta.created = chunk.created;
                 if (chunk.model) lastMeta.model = chunk.model;
+                if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
                 const data = `data: ${JSON.stringify(chunk)}\n\n`;
+                collectFrame(data);
                 controller.enqueue(new TextEncoder().encode(data));
-              } catch (err) {
-                controller.error(err);
+              } catch (err: any) {
+                // Real content was already forwarded before the break, so finish
+                // the SSE response honestly instead of leaving the client
+                // hanging on a truncated body. Nothing is stored: the turn
+                // never completed, so there is no answer to replay.
+                streamCacheable = false;
+                if (streamFrames) streamFrames.length = 0;
+                const enc = new TextEncoder();
+                const errorFrame = `data: ${JSON.stringify({
+                  error: { message: `Provider error: ${err?.message ?? 'stream interrupted'}`, type: 'stream_error' },
+                })}\n\n`;
+                controller.enqueue(enc.encode(errorFrame));
+                controller.enqueue(enc.encode('data: [DONE]\n\n'));
+                controller.close();
               }
             },
           });
@@ -391,6 +566,7 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
               'Cache-Control': 'no-cache',
               'Connection': 'keep-alive',
               'X-Routed-Via': `${route.platform}/${route.modelId}`,
+              'X-FreeLLM-Cache': cacheKey ? 'MISS' : 'OFF',
               ...(attempt > 0 ? { 'X-Fallback-Attempts': String(attempt) } : {}),
             },
           });
@@ -422,10 +598,34 @@ export async function proxyRoute(req: Request, _url: URL): Promise<Response> {
             Date.now() - start, null
           );
 
+          // Persist the completed response for Idempotency-Key replays. Only a
+          // non-streaming request with a valid key reaches here; a truncated
+          // turn (finish_reason 'length') is NOT stored — replaying a cut-off
+          // answer would be worse than regenerating, matching the cache policy.
+          if (idemKey && idemFingerprint && result.choices?.[0]?.finish_reason !== 'length') {
+            storeIdempotencyResult(hashIdempotencyKey(idemKey), idemFingerprint, 200, result);
+          }
+
+          // Cache the freshly-generated answer so an identical later request is served
+          // from memory without spending another free-tier slot. A truncated
+          // turn (finish_reason 'length') is NOT cached: replaying a cut-off
+          // answer forever would be worse than regenerating.
+          if (cacheKey && result.choices?.[0]?.finish_reason !== 'length') {
+            storeCachedResponse(cacheKey, {
+              body: result,
+              platform: route.platform,
+              modelId: route.modelId,
+              keyId: route.keyId,
+              promptTokens: result.usage?.prompt_tokens ?? estimatedInputTokens,
+              completionTokens: result.usage?.completion_tokens ?? 0,
+            });
+          }
+
           return new Response(JSON.stringify(result), {
             headers: {
               'Content-Type': 'application/json',
               'X-Routed-Via': `${route.platform}/${route.modelId}`,
+              'X-FreeLLM-Cache': cacheKey ? 'MISS' : 'OFF',
               ...(attempt > 0 ? { 'X-Fallback-Attempts': String(attempt) } : {}),
             },
           });

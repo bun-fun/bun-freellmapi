@@ -142,8 +142,8 @@ export async function settingsRoute(req: Request, _url: URL): Promise<Response> 
   // button sends the DRAFT value; an empty body falls back to the saved proxy
   // URL. The probe never persists anything.
   if (path === '/api/settings/proxy/test' && req.method === 'POST') {
-    let body: { proxyUrl?: string } = {};
-    try { body = await req.json(); } catch { /* empty body → probe the saved URL */ }
+    let body: { proxyUrl?: string } | undefined = {};
+    try { body = (await req.json()) as { proxyUrl?: string }; } catch { /* empty body → probe the saved URL */ }
     return jsonResponse(await probeProxyUrl(body?.proxyUrl, { targetUrl: proxyProbeTarget() }));
   }
 
