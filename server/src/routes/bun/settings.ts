@@ -29,6 +29,10 @@ import { getGeminiModelMap, setGeminiModelMap } from '../../services/gemini-map.
 import { getOllamaEmulationMode } from './ollama.js';
 import { listUrlTokens, mintUrlToken, revokeUrlToken } from '../../services/url-tokens.js';
 import { MCP_ENABLED_SETTING, isMcpServerEnabled } from './mcp.js';
+import {
+  getMinReliabilityFloor, setMinReliabilityFloor,
+  isProviderMomentAttributionEnabled, setProviderMomentAttribution,
+} from '../../services/router.js';
 
 /**
  * What the proxy probe should call: the /models endpoint of a provider the
@@ -115,6 +119,67 @@ export async function settingsRoute(req: Request, _url: URL): Promise<Response> 
       }
       setSetting(MCP_ENABLED_SETTING, parsed.data.enabled ? '1' : '0');
       return jsonResponse({ enabled: isMcpServerEnabled() });
+    }
+  }
+
+  // Minimum reliability floor: drop models whose observed success rate falls
+  // below this decimal (0.8 = 80%) from routing. Under-observed models stay in
+  // the exploration pool, and the floor never empties the whole chain. null =
+  // disabled (the default for existing installs). Takes effect on the next
+  // request — no restart needed.
+  if (path === '/api/settings/min-reliability-floor') {
+    if (req.method === 'GET') {
+      return jsonResponse({ floor: getMinReliabilityFloor() ?? null });
+    }
+    if (req.method === 'PUT') {
+      let body: unknown;
+      try { body = await req.json(); } catch { body = undefined; }
+      const parsed = z.object({ floor: z.number().min(0).max(1).nullable().optional() })
+        .safeParse(body);
+      if (!parsed.success || parsed.data.floor === undefined) {
+        return jsonResponse({
+          error: {
+            message: 'Invalid min-reliability-floor: send {"floor": 0..1 | null}',
+            type: 'invalid_request_error',
+          },
+        }, 400);
+      }
+      try {
+        setMinReliabilityFloor(parsed.data.floor);
+        return jsonResponse({ floor: getMinReliabilityFloor() ?? null });
+      } catch (err: any) {
+        return jsonResponse({
+          error: {
+            message: `Invalid min-reliability-floor: ${err.message}`,
+            type: 'invalid_request_error',
+          },
+        }, 400);
+      }
+    }
+  }
+
+  // Provider-moment failure attribution (opt-in, #1347): tag 429 / 5xx /
+  // timeout / transport failures as the provider's bad minute so they steer the
+  // key without counting against the model's reliability. Off by default; the
+  // ROUTER_PROVIDER_MOMENT_ATTRIBUTION env var pins the behaviour when set.
+  if (path === '/api/settings/provider-moment-attribution') {
+    if (req.method === 'GET') {
+      return jsonResponse({ enabled: isProviderMomentAttributionEnabled() });
+    }
+    if (req.method === 'PUT') {
+      let body: unknown;
+      try { body = await req.json(); } catch { body = undefined; }
+      const parsed = z.object({ enabled: z.boolean() }).safeParse(body);
+      if (!parsed.success) {
+        return jsonResponse({
+          error: {
+            message: 'Invalid provider-moment-attribution: send {"enabled": true|false}',
+            type: 'invalid_request_error',
+          },
+        }, 400);
+      }
+      setProviderMomentAttribution(parsed.data.enabled);
+      return jsonResponse({ enabled: isProviderMomentAttributionEnabled() });
     }
   }
 
