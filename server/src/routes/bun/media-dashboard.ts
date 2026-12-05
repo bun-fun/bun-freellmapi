@@ -36,13 +36,19 @@ export function mediaListRoute(): Response {
   }), { headers: { 'Content-Type': 'application/json' } });
 }
 
-// GET /api/media/usage?modality=image|audio
+// GET /api/media/usage?modality=image|video|audio|transcription
+//
+// Every modality the media_models table carries, not just image/audio: the Audio
+// tab's STT section logs request_type='transcription' (see logMedia), so
+// restricting the query to image/audio dead-ended that card on a 400.
 export function mediaUsageRoute(req: Request): Response {
   const url = new URL(req.url);
-  const modality = url.searchParams.get('modality');
-  if (modality !== 'image' && modality !== 'audio') {
-    return new Response(JSON.stringify({ error: { message: 'modality must be image or audio' } }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+  const parsed = z.enum(['image', 'video', 'audio', 'transcription'])
+    .safeParse(url.searchParams.get('modality'));
+  if (!parsed.success) {
+    return new Response(JSON.stringify({ error: { message: 'modality must be image, video, audio or transcription' } }), { status: 400, headers: { 'Content-Type': 'application/json' } });
   }
+  const modality = parsed.data;
 
   const db = getDb();
   const rows = db.prepare(`
@@ -53,6 +59,12 @@ export function mediaUsageRoute(req: Request): Response {
     LEFT JOIN requests r
       ON r.request_type = ? AND r.status = 'success'
      AND r.platform = mm.platform AND r.model_id = mm.model_id
+     AND (r.media_model_db_id = mm.id OR (r.media_model_db_id IS NULL AND (
+       mm.platform <> 'custom' OR mm.endpoint_scope = COALESCE((
+         SELECT RTRIM(TRIM(k.base_url), '/') FROM api_keys k
+         WHERE k.id = r.key_id AND k.platform = 'custom'
+       ), '')
+     )))
      AND r.created_at >= datetime('now', 'start of month')
     WHERE mm.modality = ? AND mm.enabled = 1
     GROUP BY mm.id ORDER BY mm.priority ASC
