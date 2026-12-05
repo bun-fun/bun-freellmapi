@@ -67,7 +67,7 @@ export async function completionsRoute(req: Request): Promise<Response> {
   const parsed = CompletionBody.safeParse(body);
   if (!parsed.success) {
     return new Response(JSON.stringify({
-      error: { message: `Invalid request: ${parsed.error.errors.map(e => e.message).join(', ')}`, type: 'invalid_request_error' },
+      error: { message: `Invalid request: ${parsed.error.issues.map(e => e.message).join(', ')}`, type: 'invalid_request_error' },
     }), { status: 400, headers: { 'Content-Type': 'application/json' } });
   }
 

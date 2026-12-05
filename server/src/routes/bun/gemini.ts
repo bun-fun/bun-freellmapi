@@ -130,7 +130,7 @@ export async function geminiGenerateRoute(req: Request, model: string, stream: b
 
   const parsed = generateSchema.safeParse(body);
   if (!parsed.success) {
-    const detail = parsed.error.errors.slice(0, 5)
+    const detail = parsed.error.issues.slice(0, 5)
       .map(e => `${e.path.join('.') || 'body'}: ${e.message}`).join(', ');
     return sendError(400, `Invalid Gemini request: ${detail}`);
   }

@@ -190,7 +190,7 @@ export async function embeddingsCustomRoute(req: Request): Promise<Response> {
 
   const parsed = customEmbeddingSchema.safeParse(body);
   if (!parsed.success) {
-    return jsonResponse({ error: { message: parsed.error.errors.map(e => e.message).join(', ') } }, 400);
+    return jsonResponse({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } }, 400);
   }
 
   const db = getDb();

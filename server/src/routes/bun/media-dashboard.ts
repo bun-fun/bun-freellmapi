@@ -78,7 +78,13 @@ const customMediaSchema = z.object({
   baseUrl: z.string().url('baseUrl must be a valid URL'),
   model: z.string().min(1),
   displayName: z.string().optional(),
-  modality: z.enum(['image', 'audio']),
+  // 'transcription' registers a custom OpenAI-compatible STT endpoint.
+  // 'search' registers a custom web search relay (Tavily wire shape at
+  // POST {base_url}/search), listed on the Search page and tried first by
+  // POST /v1/search. 'decision' registers a custom decision endpoint (POST
+  // {base_url}/decide — see services/decision.ts), listed on the Decision page
+  // and runnable by POST /v1/decisions.
+  modality: z.enum(['image', 'audio', 'transcription', 'search', 'decision']),
   apiKey: z.string().optional(),
   label: z.string().optional(),
   quotaLabel: z.string().optional(),
@@ -93,14 +99,17 @@ export async function mediaCustomRoute(req: Request): Promise<Response> {
 
   const parsed = customMediaSchema.safeParse(body);
   if (!parsed.success) {
-    return new Response(JSON.stringify({ error: { message: parsed.error.errors.map(e => e.message).join(', ') } }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } }), { status: 400, headers: { 'Content-Type': 'application/json' } });
   }
 
   const db = getDb();
   const baseUrl = parsed.data.baseUrl.trim().replace(/\/+$/, '');
   const modelId = parsed.data.model.trim();
   if (!modelId) return new Response(JSON.stringify({ error: { message: 'model is required' } }), { status: 400, headers: { 'Content-Type': 'application/json' } });
-  const displayName = parsed.data.displayName?.trim() || modelId;
+  // Optional: NULL means "no opinion". A new model takes its id, and a model
+  // already on record keeps the name it has instead of being reset by a submit
+  // that simply left the field blank.
+  const submittedName = parsed.data.displayName?.trim() || null;
   const label = parsed.data.label?.trim() || undefined;
   const providedKey = parsed.data.apiKey?.trim() || undefined;
   const quotaLabel = parsed.data.quotaLabel?.trim() || 'custom endpoint';
@@ -111,7 +120,7 @@ export async function mediaCustomRoute(req: Request): Promise<Response> {
     // /api/keys/custom (#1051).
     const { modelDbId } = registerCustomMediaModel(db, keyId, {
       modelId,
-      displayName,
+      displayName: submittedName,
       modality: parsed.data.modality,
       quotaLabel,
     });
@@ -119,9 +128,11 @@ export async function mediaCustomRoute(req: Request): Promise<Response> {
   });
 
   const result = upsert();
+  const storedName = (db.prepare('SELECT display_name FROM media_models WHERE id = ?')
+    .get(result.modelDbId) as { display_name: string }).display_name;
   return new Response(JSON.stringify({
     success: true, keyId: result.keyId, modelDbId: result.modelDbId,
-    platform: 'custom', baseUrl, model: modelId, displayName, modality: parsed.data.modality,
+    platform: 'custom', baseUrl, model: modelId, displayName: storedName, modality: parsed.data.modality,
     maskedKey: maskKey(result.storedKeyForMask),
   }), { status: 201, headers: { 'Content-Type': 'application/json' } });
 }

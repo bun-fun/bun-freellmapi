@@ -1,6 +1,11 @@
 import { getDb } from '../../db/index.js';
 import { jsonResponse } from '../../lib/json.js';
 import { providerIdFor, providerDisplayName } from '../../lib/provider-identity.js';
+import { searchAnalytics, type SearchAnalyticsRange } from '../../services/search.js';
+
+// Web searches live in their own log (search_requests), so they never show up
+// in the chat totals above; the dashboard's search cards read /search.
+const SEARCH_RANGES: readonly SearchAnalyticsRange[] = ['24h', '7d', '30d', '90d', 'all'];
 
 // The endpoint identity of a request, in SQL: the serving key's base_url, ''
 // when the key is gone or carries none (every catalog key). Mirrors
@@ -21,6 +26,13 @@ export async function analyticsRoute(req: Request, url: URL): Promise<Response> 
   const path = url.pathname;
   const range = url.searchParams.get('range') ?? '7d';
   const since = getTimeFilter(range);
+
+  // Web-search summary (Models → Search + the Analytics page's search card).
+  if (path === '/api/analytics/search' && req.method === 'GET') {
+    const raw = url.searchParams.get('range') ?? '7d';
+    const searchRange = (SEARCH_RANGES as readonly string[]).includes(raw) ? raw as SearchAnalyticsRange : '7d';
+    return jsonResponse(searchAnalytics(searchRange));
+  }
 
   // Summary stats
   if (path === '/api/analytics/summary' && req.method === 'GET') {

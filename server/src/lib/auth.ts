@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { getDb } from '../db/index.js';
 import { jsonResponse } from './json.js';
+import { resolveAuth, type ResolvedAuth } from './system-prompt.js';
 
 export interface AuthUser {
   id: number;
@@ -50,4 +51,26 @@ export function authenticateRequest(req: Request): AuthResult {
   }
 
   return { ok: true, user: { id: session.user_id, username: session.username } };
+}
+
+// ── Inference credentials (/v1 surfaces) ────────────────────────────────────
+//
+// The unified key or a client-profile key, accepted from any of the headers
+// OpenAI, Anthropic and Gemini clients send. Kept separate from the dashboard
+// session above: a session cookie never opens /v1, and a profile key never
+// opens /api.
+
+/** Extract the caller's inference token from the standard client headers. */
+export function extractApiToken(req: Request): string | undefined {
+  const bearer = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim();
+  if (bearer) return bearer;
+  const apiKey = req.headers.get('x-api-key')?.trim();
+  if (apiKey) return apiKey;
+  return req.headers.get('x-goog-api-key')?.trim() || undefined;
+}
+
+/** Resolve the caller's inference credential, or null when the request must be
+ *  answered with a 401. */
+export function requireInferenceAuth(req: Request): ResolvedAuth | null {
+  return resolveAuth(extractApiToken(req));
 }

@@ -12,6 +12,8 @@ import { settingsRoute } from './routes/bun/settings.js';
 import { updateRoute } from './routes/bun/update.js';
 import { compressionRoute } from './routes/bun/compression.js';
 import { clientProfilesRoute } from './routes/bun/client-profiles.js';
+import { searchRoute, searchInferenceRoute } from './routes/bun/search.js';
+import { decisionsRoute, decisionsInferenceRoute } from './routes/bun/decisions.js';
 import { proxyRoute } from './routes/bun/proxy.js';
 import { responsesRoute } from './routes/bun/responses.js';
 import { anthropicRoute, anthropicCountTokensRoute } from './routes/bun/anthropic.js';
@@ -33,6 +35,13 @@ import {
   getOllamaEmulationMode,
 } from './routes/bun/ollama.js';
 import { urlTokenRoute } from './routes/bun/url-tokens.js';
+import { profilesRoute } from './routes/bun/profiles.js';
+import { logsRoute } from './routes/bun/logs.js';
+import { backupsRoute } from './routes/bun/backups.js';
+import { cacheRoute } from './routes/bun/cache.js';
+import { freeTierRoute } from './routes/bun/free-tier.js';
+import { moderationRoute } from './routes/bun/moderation.js';
+import { mcpRoute } from './routes/bun/mcp.js';
 import { startCustomModelSync } from './services/custom-model-sync.js';
 import { startModelsDevSync } from './services/models-dev-sync.js';
 import {
@@ -86,6 +95,14 @@ async function start() {
           'Access-Control-Allow-Credentials': 'true',
         }
       });
+    }
+
+    // MCP server (Model Context Protocol, stateless Streamable HTTP). Outside
+    // the /api dashboard-session gate: it authenticates with the unified key
+    // like the rest of /v1.
+    if (pathname === '/mcp') {
+      const res = await mcpRoute(req, url);
+      return addCors(req, res);
     }
 
     // Ollama emulation routes — own their exact /api/* paths with their own
@@ -178,6 +195,18 @@ async function start() {
       return addCors(req, res);
     }
 
+    // Models → Search: catalog engines, toggles, per-card test, readiness.
+    if (pathname.startsWith('/api/search')) {
+      const res = await searchRoute(req, url);
+      return addCors(req, res);
+    }
+
+    // Models → Decision: catalog decision models, toggles, per-card test, try.
+    if (pathname.startsWith('/api/decisions')) {
+      const res = await decisionsRoute(req, url);
+      return addCors(req, res);
+    }
+
     if (pathname === '/api/platforms') {
       const res = await platformsRoute(req, url);
       return addCors(req, res);
@@ -192,6 +221,36 @@ async function start() {
     // admin route; the unified /v1 key does not open it).
     if (pathname.startsWith('/api/conversations')) {
       const res = await conversationsRoute(req, url);
+      return addCors(req, res);
+    }
+
+    // Model chains / profiles (the chain picker behind Models → Decision).
+    if (pathname.startsWith('/api/profiles')) {
+      const res = await profilesRoute(req, url);
+      return addCors(req, res);
+    }
+
+    // Live server log tail for the dashboard.
+    if (pathname.startsWith('/api/logs')) {
+      const res = await logsRoute(req, url);
+      return addCors(req, res);
+    }
+
+    // SQL snapshots: dump, restore, download, delete, nightly schedule.
+    if (pathname.startsWith('/api/backups')) {
+      const res = await backupsRoute(req, url);
+      return addCors(req, res);
+    }
+
+    // Response-cache status and controls.
+    if (pathname.startsWith('/api/cache')) {
+      const res = await cacheRoute(req, url);
+      return addCors(req, res);
+    }
+
+    // Pool-deduped free-tier budget overview.
+    if (pathname === '/api/free-tier') {
+      const res = await freeTierRoute(req, url);
       return addCors(req, res);
     }
 
@@ -302,6 +361,24 @@ async function start() {
       const token = parts[3] ?? '';
       const restPath = '/' + parts.slice(4).join('/');
       const res = await urlTokenRoute(req, url, token, restPath);
+      return addCors(req, res);
+    }
+
+    // Web search for API callers (before the proxy's /v1 catch-all)
+    if (pathname === '/v1/search' || pathname === '/v1/search/engines') {
+      const res = await searchInferenceRoute(req, url);
+      return addCors(req, res);
+    }
+
+    // Decision models for API callers; /v1/systemone is a System One alias
+    if (pathname === '/v1/decisions' || pathname === '/v1/systemone' || pathname === '/v1/decisions/models') {
+      const res = await decisionsInferenceRoute(req, url);
+      return addCors(req, res);
+    }
+
+    // OpenAI-compatible content moderation (before the proxy's /v1 catch-all)
+    if (pathname === '/v1/moderations' && req.method === 'POST') {
+      const res = await moderationRoute(req, url);
       return addCors(req, res);
     }
 

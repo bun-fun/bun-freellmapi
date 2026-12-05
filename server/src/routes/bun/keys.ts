@@ -15,6 +15,7 @@ import { registerCustomMediaModel } from '../../services/custom-media-register.j
 import { probeEmbeddingDimensions, registerCustomEmbeddingModel } from '../../services/embeddings.js';
 import { parseKeysFromFile, stripTrailingCommas, stripJsoncComments } from '../../lib/key-parser.js';
 import { verifyPassword } from '../../lib/password.js';
+import { isSearchPlatform } from '../../lib/search-platforms.js';
 
 const PLATFORMS = [
   'google', 'groq', 'cerebras', 'sambanova', 'bai', 'nvidia', 'mistral',
@@ -290,6 +291,9 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
         return {
           platform: p.platform,
           name: p.name,
+          // 'search' keys serve /v1/search and the agents' web_search tools,
+          // never chat; the dashboard groups them separately.
+          kind: isSearchPlatform(p.platform) ? 'search' as const : 'chat' as const,
           keyless: p.keyless,
           configured: keyCount > 0,
           keyCount,
@@ -856,7 +860,7 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
     try { body = await req.json(); } catch { body = undefined; }
     const parsed = discoverModelsSchema.safeParse(body);
     if (!parsed.success) {
-      return jsonResponse({ error: { message: parsed.error.errors.map(e => e.message).join(', ') } }, 400);
+      return jsonResponse({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } }, 400);
     }
 
     let endpoint: CustomEndpointRef;
@@ -916,7 +920,7 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
     try { body = await req.json(); } catch { body = undefined; }
     const parsed = discoverModelsSchema.safeParse(body);
     if (!parsed.success) {
-      return jsonResponse({ error: { message: parsed.error.errors.map(e => e.message).join(', ') } }, 400);
+      return jsonResponse({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } }, 400);
     }
 
     let endpoint: CustomEndpointRef;
@@ -1105,7 +1109,7 @@ export async function apiKeysRoute(req: Request, _url: URL): Promise<Response> {
     });
     const parsed = z.object({ keys: z.array(importKeySchema).max(100) }).safeParse(body);
     if (!parsed.success) {
-      return jsonResponse({ error: { message: parsed.error.errors.map(e => e.message).join(', ') } }, 400);
+      return jsonResponse({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } }, 400);
     }
 
     let imported = 0;

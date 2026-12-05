@@ -28,6 +28,7 @@ import { getClaudeModelMap, setClaudeModelMap } from '../../services/anthropic-m
 import { getGeminiModelMap, setGeminiModelMap } from '../../services/gemini-map.js';
 import { getOllamaEmulationMode } from './ollama.js';
 import { listUrlTokens, mintUrlToken, revokeUrlToken } from '../../services/url-tokens.js';
+import { MCP_ENABLED_SETTING, isMcpServerEnabled } from './mcp.js';
 
 /**
  * What the proxy probe should call: the /models endpoint of a provider the
@@ -81,13 +82,39 @@ export async function settingsRoute(req: Request, _url: URL): Promise<Response> 
       if (!parsed.success) {
         return jsonResponse({
           error: {
-            message: `Invalid update check setting: ${parsed.error.errors.map(e => e.message).join(', ')}`,
+            message: `Invalid update check setting: ${parsed.error.issues.map(e => e.message).join(', ')}`,
             type: 'invalid_request_error',
           },
         }, 400);
       }
       setSetting(UPDATE_CHECK_SETTING, parsed.data.enabled ? '1' : '0');
       return jsonResponse({ enabled: isAutoUpdateCheckEnabled() });
+    }
+  }
+
+  // MCP server toggle (#925): the /mcp surface exposes provider health, usage
+  // stats and a routing control to anything holding the unified key, so it is
+  // opt-in rather than always-on. The stored default is decided once by the
+  // baseline migration (existing installs keep it on, fresh installs start
+  // off); this endpoint only flips it, read per request so no restart is needed.
+  if (path === '/api/settings/enable-mcp') {
+    if (req.method === 'GET') {
+      return jsonResponse({ enabled: isMcpServerEnabled() });
+    }
+    if (req.method === 'PUT') {
+      let body: unknown;
+      try { body = await req.json(); } catch { body = undefined; }
+      const parsed = z.object({ enabled: z.boolean() }).strict().safeParse(body);
+      if (!parsed.success) {
+        return jsonResponse({
+          error: {
+            message: `Invalid MCP setting: ${parsed.error.issues.map(e => e.message).join(', ')}`,
+            type: 'invalid_request_error',
+          },
+        }, 400);
+      }
+      setSetting(MCP_ENABLED_SETTING, parsed.data.enabled ? '1' : '0');
+      return jsonResponse({ enabled: isMcpServerEnabled() });
     }
   }
 
@@ -133,7 +160,7 @@ export async function settingsRoute(req: Request, _url: URL): Promise<Response> 
         if (!parsed.success) {
           return jsonResponse({
             error: {
-              message: `Invalid compression config: ${parsed.error.errors.map(e => e.message).join(', ')}`,
+              message: `Invalid compression config: ${parsed.error.issues.map(e => e.message).join(', ')}`,
               type: 'invalid_request_error',
             },
           }, 400);
@@ -161,7 +188,7 @@ export async function settingsRoute(req: Request, _url: URL): Promise<Response> 
         // the default and every dashboard save silently reverts.
         const parsed = savedFusionConfigSchema.safeParse(body);
         if (!parsed.success) {
-          return jsonResponse({ error: { message: 'Invalid fusion config: ' + parsed.error.errors.map(e => e.message).join(', ') } }, 400);
+          return jsonResponse({ error: { message: 'Invalid fusion config: ' + parsed.error.issues.map(e => e.message).join(', ') } }, 400);
         }
         return jsonResponse({ config: setSavedFusionConfig(parsed.data), maxK: getFusionMaxK() });
       } catch (err: any) {
@@ -244,7 +271,7 @@ export async function settingsRoute(req: Request, _url: URL): Promise<Response> 
       if (!parsed.success) {
         return jsonResponse({
           error: {
-            message: `Invalid agent compatibility settings: ${parsed.error.errors.map(error => error.message).join(', ')}`,
+            message: `Invalid agent compatibility settings: ${parsed.error.issues.map(error => error.message).join(', ')}`,
             type: 'invalid_request_error',
           },
         }, 400);

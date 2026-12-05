@@ -29,6 +29,8 @@ import { settingsRoute } from './routes/bun/settings.js';
 import { updateRoute } from './routes/bun/update.js';
 import { compressionRoute } from './routes/bun/compression.js';
 import { clientProfilesRoute } from './routes/bun/client-profiles.js';
+import { searchRoute, searchInferenceRoute } from './routes/bun/search.js';
+import { decisionsRoute, decisionsInferenceRoute } from './routes/bun/decisions.js';
 import { authRoute } from './routes/bun/auth.js';
 import { platformsRoute } from './routes/bun/platforms.js';
 import { premiumRoute } from './routes/bun/premium.js';
@@ -40,6 +42,13 @@ import { urlTokenRoute } from './routes/bun/url-tokens.js';
 import { mediaListRoute, mediaUsageRoute, mediaCustomRoute, mediaUpdateRoute, mediaDeleteRoute } from './routes/bun/media-dashboard.js';
 import { embeddingsListRoute, embeddingsUsageRoute, embeddingsUpdateRoute, embeddingsCustomRoute, embeddingsDeleteRoute } from './routes/bun/embeddings-dashboard.js';
 import { openapiRoute, docsRoute } from './routes/bun/docs.js';
+import { profilesRoute } from './routes/bun/profiles.js';
+import { logsRoute } from './routes/bun/logs.js';
+import { backupsRoute } from './routes/bun/backups.js';
+import { cacheRoute } from './routes/bun/cache.js';
+import { freeTierRoute } from './routes/bun/free-tier.js';
+import { moderationRoute } from './routes/bun/moderation.js';
+import { mcpRoute } from './routes/bun/mcp.js';
 import { serveStatic } from './lib/static.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -122,6 +131,12 @@ class TestServer {
           }
         }
 
+        // MCP server (Model Context Protocol). Outside the /api session gate:
+        // it authenticates with the unified API key like /v1.
+        if (pathname === '/mcp') {
+          return addCors(req, await mcpRoute(req, url));
+        }
+
         // Auth routes
         if (pathname.startsWith('/api/auth/')) {
           return addCors(req, await authRoute(req, url));
@@ -143,9 +158,16 @@ class TestServer {
         if (pathname.startsWith('/api/update')) return addCors(req, await updateRoute(req, url));
         if (pathname.startsWith('/api/compression')) return addCors(req, await compressionRoute(req, url));
         if (pathname.startsWith('/api/client-profiles')) return addCors(req, await clientProfilesRoute(req, url));
+        if (pathname.startsWith('/api/search')) return addCors(req, await searchRoute(req, url));
+        if (pathname.startsWith('/api/decisions')) return addCors(req, await decisionsRoute(req, url));
         if (pathname === '/api/platforms') return addCors(req, await platformsRoute(req, url));
         if (pathname.startsWith('/api/premium')) return addCors(req, await premiumRoute(req, url));
         if (pathname.startsWith('/api/conversations')) return addCors(req, await conversationsRoute(req, url));
+        if (pathname.startsWith('/api/profiles')) return addCors(req, await profilesRoute(req, url));
+        if (pathname.startsWith('/api/logs')) return addCors(req, await logsRoute(req, url));
+        if (pathname.startsWith('/api/backups')) return addCors(req, await backupsRoute(req, url));
+        if (pathname.startsWith('/api/cache')) return addCors(req, await cacheRoute(req, url));
+        if (pathname === '/api/free-tier') return addCors(req, await freeTierRoute(req, url));
 
         // Media dashboard
         if (pathname === '/api/media' && req.method === 'GET') return addCors(req, mediaListRoute());
@@ -197,6 +219,19 @@ class TestServer {
           return addCors(req, r);
         }
 
+        // Web search and decision models for API callers
+        if (pathname === '/v1/search' || pathname === '/v1/search/engines') {
+          return addCors(req, await searchInferenceRoute(req, url));
+        }
+        if (pathname === '/v1/decisions' || pathname === '/v1/systemone' || pathname === '/v1/decisions/models') {
+          return addCors(req, await decisionsInferenceRoute(req, url));
+        }
+
+        // OpenAI-compatible content moderation
+        if (pathname === '/v1/moderations' && req.method === 'POST') {
+          return addCors(req, await moderationRoute(req, url));
+        }
+
         // OpenAI-compatible proxy (chat/completions, models, etc.)
         if (pathname.startsWith('/v1')) { const r = await proxyRoute(req, url); return addCors(req, r); }
 
@@ -242,7 +277,13 @@ class TestServer {
 
     return {
       address: () => ({ port: this._bunServer!.port, address: '127.0.0.1' }),
-      close: () => this._bunServer!.stop(true),
+      // Express's close(callback) fires the callback when the server is down;
+      // Bun's stop() is synchronous, so call it immediately. Tests that await
+      // the callback (afterAll) hang forever without it.
+      close: (callback?: () => void): void => {
+        this._bunServer!.stop(true);
+        callback?.();
+      },
       // Bun.serve binds synchronously, so the Express-era `server.listening`
       // probe and the `await server.once('listening', ...)` guard both see an
       // already-listening socket.
@@ -253,6 +294,17 @@ class TestServer {
       },
     };
   }
+
+  // The surface `App` exposes; `listen()` hands out a per-server equivalent,
+  // but the few tests that use the instance directly need it too.
+  close(): void {
+    if (this._bunServer) this._bunServer.stop(true);
+  }
+  once(_event: string, _callback: () => void): any { return this; }
+  address(): { port: number; address: string } | undefined {
+    return this._bunServer ? { port: this._bunServer.port, address: '127.0.0.1' } : undefined;
+  }
+  get listening(): boolean { return this._bunServer !== null; }
 
   // Express middleware no-ops
   use(_path: any, _handler?: any): any { return this; }

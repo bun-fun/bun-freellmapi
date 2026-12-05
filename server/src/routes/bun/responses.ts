@@ -267,7 +267,7 @@ export async function responsesRoute(req: Request, _url: URL): Promise<Response>
   if (!parsed.success) {
     return new Response(JSON.stringify({
       error: {
-        message: `Invalid request: ${parsed.error.errors.map((e) => `${e.path.join('.')}: ${e.message}`).join(', ')}`,
+        message: `Invalid request: ${parsed.error.issues.map((e) => `${e.path.join('.')}: ${e.message}`).join(', ')}`,
         type: 'invalid_request_error',
       },
     }), { status: 400, headers: { 'Content-Type': 'application/json' } });
