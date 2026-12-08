@@ -58,6 +58,84 @@ Server default port: 3001. Client Vite dev port: 5173. Build output: `server/dis
 
 **Proxy/outbound (`server/src/lib/proxy.ts`):** Supports HTTP/HTTPS/SOCKS proxies with per-platform bypass, NO_PROXY rules, lazy undici import (avoids crash on Node), and global fetch dispatcher cache for wake-from-suspend recovery.
 
+### PHP port (`php/`)
+
+A PHP 8 port of the server that runs under caddy/nginx + php-fpm against the same
+SQLite file, mountable under a path prefix (e.g. `/php-freellmapi`). `php/index.php`
+is the front controller: it strips the mount prefix, serves the built SPA
+(`FREELLMAPI_WEB_DIR`, no-cache for `index.html`), and dispatches by prefix to one
+route module per API group — add a module there rather than growing `index.php`.
+
+Route modules (`php/src/routes/`): `AuthRoutes` (`/api/auth/*`), `SettingsRoutes`,
+`ModelsRoutes`, `KeysRoutes`, `HealthRoutes`, `FallbackRoutes` (writes + quota
+forecast; delegates the GET reads to `AdminRoutes`), `ProfilesRoutes`,
+`AnalyticsRoutes`, `MediaRoutes`, `EmbeddingsRoutes`, plus `GeminiRoutes` and
+`ProxyRoutes` for `/v1beta` and `/v1/chat`. Every dashboard module calls
+`Auth::requireSession` itself, mirroring the `/api/*` gate of the Bun server.
+
+Supporting pieces: `src/db/` (SQLite3 wrapper + schema), `src/lib/`
+(`Request`, `Response`, `Crypto` — byte-compatible with `lib/crypto.ts`, `Password`
+— scrypt via the OpenSSL CLI, `Support`, `Net` — the CA bundle + cURL defaults),
+`src/services/` (`Router`, `RateLimit`, `ModelGroups`, `Settings`, `CustomEndpoint`,
+`Backup`), `src/providers/` (`Registry` + `OpenAICompatProvider`).
+
+PHP-host knobs worth knowing: errors are logged to `<data dir>/php-errors.log`
+(`FREEAPI_PHP_LOG`) and never printed into a JSON body; the API surfaces call
+`set_time_limit(0)` (`FREEAPI_MAX_EXECUTION_SECONDS`); outbound HTTPS needs a CA
+bundle, resolved from `FREEAPI_CA_BUNDLE` / `SSL_CERT_FILE` / `<data
+dir>/cacert.pem` (Windows PHP ships `curl.cainfo` unset and `PHP_INI_SYSTEM`);
+the chat fallback loop stops at `FALLBACK_TIME_BUDGET_MS` (default 45s) and
+classifies failures as model-level (next model), payment/quota (bench the key a
+day), credential (mark invalid) or retryable (cooldown + next key). Streaming
+uses a `curl_multi` + `SELECT` loop so SSE frames reach the client as they
+arrive instead of after the whole upstream body is buffered.
+
+The PHP port also implements a working response cache (`services/ResponseCache.php`
++ `/api/cache/*`): entries live in `response_cache` keyed by a canonical hash of
+the request, honoured on non-streaming tool-free completions only, with TTL /
+temperature ceiling / LRU cap read from `RESPONSE_CACHE_*` env vars, plus
+`X-FreeLLM-Cache: off` per-request opt-out.
+
+Request compression is wired the same way (`services/Compression.php`,
+`/api/compression/*`): dedup / toolfilter / relevance / hard-budget engines run
+in the proxy when a mode is configured (default `off`), stats persist in
+`settings.compression_stats`; the Bun-only engines (lite, read-lifecycle,
+jsoncompact, aging) are reported as `unsupported` rather than faked.
+
+The other inference surfaces are ported too, all of them translating to the
+internal OpenAI chat shape and reusing the one fallback loop in
+`routes/bun/SseProxy.php`:
+
+- `POST /v1/messages`, `POST /v1/messages/count_tokens` (`AnthropicRoutes.php`) —
+  content blocks (tool_use/tool_result/image), Claude family resolution through
+  `anthropic_model_map`, and Anthropic's SSE event sequence
+  (`message_start`/`content_block_*`/`message_delta`/`message_stop`).
+- `POST /v1/responses` (`ResponsesRoutes.php`) — string or item-array `input`,
+  `instructions` hoisted to a system message, `response.*` SSE events.
+- `POST /v1/embeddings` (`services/EmbeddingRunner.php`, fails over within one
+  embedding family only) and `POST /v1/images/generations`
+  (`services/ImageRunner.php`, walks the `media_models` image chain); both log
+  to `requests` with `request_type` `embedding`/`image` and pick credentials
+  through `services/ProviderKeys.php`.
+
+`POST /v1/completions` (`CompletionsRoutes.php`, prompt/suffix → chat, rebuilt as
+`text_completion`) and `POST /v1/moderations` (`ModerationsRoutes.php`, served
+from `media_models` rows with modality `moderation`; an install with none gets
+an explicit 503 rather than a fabricated verdict) complete the OpenAI surfaces.
+
+`POST /v1/audio/speech` and `POST /v1/audio/transcriptions` (`AudioRoutes.php`)
+serve the `media_models` audio/transcription rows, returning raw audio bytes and
+JSON transcripts respectively.
+
+Still unimplemented on the PHP side (routes present only in the Bun server):
+`/mcp` and `POST /v1/search`. Catalog decision platforms (halx/aisense/…, which
+have Bun-only adapters) report as unavailable; custom `/decide` relays work. `Registry` carries the
+full 102-platform table (the dashboard's provider picker is client-side, so the
+server must accept every platform it offers); platforms whose Bun adapter has no
+OpenAI-compatible base URL (decision-only `halx`/`aisense`/`classifierdev`,
+TTS-only `speechflow`/`rime`, the web-search platforms) register with an empty
+`baseUrl` and simply never route chat.
+
 ### Client (`client/src/`)
 
 Vite + React 19 + TanStack Query + React Router. Pages: Keys, Models, Fallback, Analytics, Settings, Playground, Agents, Media, Embeddings, Premium. Uses shadcn/ui components with Tailwind CSS. i18n support via context. Auth via session cookie.

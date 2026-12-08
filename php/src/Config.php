@@ -20,14 +20,24 @@ final class Config
         $this->repoRoot = dirname($phpRoot);          // .../bun-freellmapi
         $this->dev = self::env('NODE_ENV') !== 'production';
 
+        // Everything is derived from the installation directory, so the tree can
+        // be copied anywhere and still boots: <app>/data next to the code, or the
+        // Bun layout (<repo>/server/src/data) when the whole repo is deployed.
+        $appData = $phpRoot . '/data';
         $this->dataDir = self::env('FREEAPI_DATA_DIR')
-            ?? $this->repoRoot . '/server/src/data';
+            ?? (is_dir($appData) || !is_dir($this->repoRoot . '/server/src/data')
+                ? $appData
+                : $this->repoRoot . '/server/src/data');
         $this->dbPath = self::env('FREEAPI_DB_PATH')
             ?: ($this->dataDir . '/freeapi.db');
 
         // Built SPA (bun run build → server/dist/web). Overridable for caddy/nginx.
+        // The built SPA usually sits in the app root itself; the Bun build output
+        // is the fallback. Both are relative to the tree, never to a server path.
         $this->webDir = self::env('FREELLMAPI_WEB_DIR')
-            ?: ($this->repoRoot . '/server/dist/web');
+            ?: (is_file($phpRoot . '/index.html')
+                ? $phpRoot
+                : $this->repoRoot . '/server/dist/web');
     }
 
     private static function env(string $key): ?string

@@ -25,3 +25,6 @@ update-hermes.sh
 
 # Monetization planning — private, never committed
 monetization/
+
+# Local editor/tool state (permissions cache) — machine-specific, never committed
+.openclaude/

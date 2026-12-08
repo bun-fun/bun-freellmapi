@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build --mode nocompress",
+    "build:hf": "vite build",
     "lint": "eslint .",
     "test": "vitest run && npm run check:i18n",
     "check:i18n": "node scripts/check-i18n.mjs",

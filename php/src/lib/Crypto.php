@@ -160,6 +160,19 @@ final class Crypto
         return self::$key !== null;
     }
 
+    /**
+     * Stable identity of the key this process decrypts with — the dump header
+     * records it so a restore can refuse a backup written under another
+     * ENCRYPTION_KEY. Same shape as encryptionKeyFingerprint() in the TS code.
+     */
+    public static function keyFingerprint(): ?string
+    {
+        if (self::$key === null) {
+            return null;
+        }
+        return 'sha256:' . substr(hash('sha256', self::$key), 0, 16);
+    }
+
     /** Same masking rules as server/src/lib/crypto.ts (maskKey). */
     public static function maskKey(string $key): string
     {

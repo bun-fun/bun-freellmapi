@@ -12,6 +12,37 @@ declare(strict_types=1);
 
 $__phpRoot = dirname(__DIR__); // .../php
 
+// ---- Errors must never reach the response body ------------------------------
+// Every API answer here is JSON, and php-fpm on this host ships with
+// display_errors=STDOUT: one PHP notice printed mid-response turns it into
+// "Unexpected token '<'". Warnings go to the error log instead, and a fatal
+// that escapes the front controller's try/catch still answers with JSON.
+ini_set('display_errors', '0');
+ini_set('display_startup_errors', '0');
+ini_set('log_errors', '1');
+error_reporting(E_ALL);
+
+set_error_handler(static function (int $severity, string $message, string $file = '', int $line = 0): bool {
+    if ((error_reporting() & $severity) === 0) {
+        return false;
+    }
+    error_log('[freellmapi] ' . $message . ' in ' . $file . ':' . $line);
+    return true;
+});
+
+register_shutdown_function(static function (): void {
+    $error = error_get_last();
+    if ($error === null || !in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
+        return;
+    }
+    if (headers_sent()) {
+        return;
+    }
+    http_response_code(500);
+    header('Content-Type: application/json');
+    echo json_encode(['error' => ['message' => 'Internal error', 'type' => 'server_error']]);
+});
+
 // ---- .env loading (parsed the same way lib/config.ts does) ------------------
 (function (string $root): void {
     foreach ([dirname($root) . '/.env', $root . '/.env'] as $file) {
@@ -103,6 +134,20 @@ function envOr(string $key, string $default): string
     $v = getenv($key);
     return ($v === false || $v === '') ? $default : $v;
 }
+
+// Diagnostics land next to the database (never in the web root, where only the
+// SPA payload is servable). FREEAPI_PHP_LOG overrides the location.
+(function (): void {
+    $target = getenv('FREEAPI_PHP_LOG');
+    if ($target === false || trim($target) === '') {
+        $dir = cfg()->dataDir;
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        $target = $dir . '/php-errors.log';
+    }
+    @ini_set('error_log', (string) $target);
+})();
 
 // Open the database (creates it + schema on first boot) and init encryption.
 $GLOBALS['DB'] ??= (static function (): Freellmapi\Db\Db {

@@ -11,6 +11,7 @@
     "dev": "cd server && bun run dev",
     "test": "cd server && bun test && cd ../client && bun test",
     "build": "cd client && bun run build && cd ../server && bun run build",
+    "build:hf": "cd client && bun run build:hf && cd ../server && bun run build",
     "build:server": "cd server && bun run build",
     "test:migrations": "cd server && bun run test:migrations",
     "db:migration:up": "cd server && bun run db:migration:up",

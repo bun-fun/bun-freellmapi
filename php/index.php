@@ -15,9 +15,36 @@ require_once __DIR__ . '/src/bootstrap.php';
 use Freellmapi\Lib\Auth;
 use Freellmapi\Lib\HttpError;
 use Freellmapi\Lib\Request;
+use Freellmapi\Routes\AdminRoutes;
+use Freellmapi\Routes\AnalyticsRoutes;
+use Freellmapi\Routes\AnthropicRoutes;
+use Freellmapi\Routes\AudioRoutes;
 use Freellmapi\Routes\AuthRoutes;
+use Freellmapi\Routes\BackupsRoutes;
+use Freellmapi\Routes\CacheRoutes;
+use Freellmapi\Routes\CompressionRoutes;
+use Freellmapi\Routes\ClientProfilesRoutes;
+use Freellmapi\Routes\DecisionsRoutes;
+use Freellmapi\Routes\CompletionsRoutes;
+use Freellmapi\Routes\ConversationsRoutes;
+use Freellmapi\Routes\EmbeddingsRoutes;
+use Freellmapi\Routes\FallbackRoutes;
 use Freellmapi\Routes\GeminiRoutes;
+use Freellmapi\Routes\HealthRoutes;
+use Freellmapi\Routes\InferenceMediaRoutes;
+use Freellmapi\Routes\KeysRoutes;
+use Freellmapi\Routes\LogsRoutes;
+use Freellmapi\Routes\MediaRoutes;
+use Freellmapi\Routes\McpRoutes;
+use Freellmapi\Routes\ModelsRoutes;
+use Freellmapi\Routes\ModerationsRoutes;
+use Freellmapi\Routes\PremiumRoutes;
+use Freellmapi\Routes\ProfilesRoutes;
+use Freellmapi\Routes\ResponsesRoutes;
 use Freellmapi\Routes\ProxyRoutes;
+use Freellmapi\Routes\SearchInferenceRoutes;
+use Freellmapi\Routes\SearchRoutes;
+use Freellmapi\Routes\SettingsRoutes;
 use function Freellmapi\Routes\apply_cors;
 use function Freellmapi\Routes\error_response;
 use function Freellmapi\Routes\json_response;
@@ -29,6 +56,11 @@ $configuredWebDir = cfg()->webDir;
 $req = Request::fromGlobals();
 $method = $req->method;
 $path = normalize_path($req);
+// Remember what normalize_path() stripped — the mount — before the request
+// object is rewritten to the stripped path (serve_static needs it later).
+$GLOBALS['MOUNT'] = $path === $req->path
+    ? ''
+    : rtrim(substr($req->path, 0, strlen($req->path) - strlen($path)), '/');
 if ($path !== $req->path) {
     $req = $req->withPath($path);
 }
@@ -54,14 +86,14 @@ if ($method === 'GET' && !is_api_path($path)) {
             && str_starts_with($realCandidate, $webRoot . DIRECTORY_SEPARATOR)
             && is_servable_static(substr(str_replace('\\', '/', $realCandidate), strlen($webRoot)))
         ) {
-            serve_static($realCandidate);
+            serve_static($realCandidate, mount_prefix($req));
             return;
         }
         // SPA fallback for extension-less routes.
         if (!str_contains(basename($path), '.')) {
             $index = $webRoot . '/index.html';
             if (is_file($index)) {
-                serve_static($index);
+                serve_static($index, mount_prefix($req));
                 return;
             }
         }
@@ -69,6 +101,16 @@ if ($method === 'GET' && !is_api_path($path)) {
 }
 
 // ── API / proxy routes ───────────────────────────────────────────────────────
+// A chat completion walks up to 20 fallback hops and a streamed answer can run
+// for minutes; PHP's default execution limit would fatal mid-request and the
+// client would see a bare 500. 0 = no limit; FREEAPI_MAX_EXECUTION_SECONDS
+// pins a finite ceiling for hosts whose FastCGI transport enforces its own.
+$maxExecution = getenv('FREEAPI_MAX_EXECUTION_SECONDS');
+set_time_limit(
+    ($maxExecution !== false && ctype_digit(trim($maxExecution))) ? (int) trim($maxExecution) : 0
+);
+ignore_user_abort(false);
+
 try {
     apply_cors();
     route_api($db, $method, $path, $req);
@@ -98,17 +140,24 @@ function normalize_path(Request $req): string
     if ($scriptMount !== '' && $scriptMount !== '.' && $scriptMount !== '/') {
         $prefixes[] = $scriptMount;
     }
-    // The app directory name is the mount point in the common
-    // <site-root>/<app>/index.php layout (e.g. /php-freellmapi).
-    $prefixes[] = '/' . basename(__DIR__);
-
     foreach (array_unique($prefixes) as $mount) {
         if ($mount !== '/' && ($path === $mount || str_starts_with($path, $mount . '/'))) {
-            $path = substr($path, strlen($mount));
-            break;
+            return substr($path, strlen($mount)) ?: '/';
         }
     }
-    return $path === '' ? '/' : $path;
+
+    // Unknown mount (a proxy that neither rewrote SCRIPT_NAME nor sent
+    // X-Forwarded-Prefix): strip leading segments until what remains is
+    // something this app actually serves. Nothing here depends on what the
+    // installation directory happens to be called.
+    $segments = array_values(array_filter(explode('/', $path), static fn ($s) => $s !== ''));
+    for ($i = 1; $i <= count($segments); $i++) {
+        $candidate = '/' . implode('/', array_slice($segments, $i - 1));
+        if (is_api_path($candidate) || $candidate === '/' || is_servable_static($candidate)) {
+            return $candidate;
+        }
+    }
+    return $path;
 }
 
 /**
@@ -144,7 +193,7 @@ function route_api(\Freellmapi\Db\Db $db, string $method, string $path, Request 
         json_response(['status' => 'ok', 'timestamp' => gmdate('c')]);
         return;
     }
-    if ($path === '/api/health' || $path === '/livez' || $path === '/readyz') {
+    if ($path === '/livez' || $path === '/readyz') {
         json_response(['status' => 'ok']);
         return;
     }
@@ -155,9 +204,159 @@ function route_api(\Freellmapi\Db\Db $db, string $method, string $path, Request 
         return;
     }
 
+    // Dashboard surfaces, one module per API prefix (session-gated inside, like
+    // the Bun server's `/api/*` gate).
+    if ($path === '/api/settings' || str_starts_with($path, '/api/settings/')) {
+        (new SettingsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/models' || str_starts_with($path, '/api/models/')) {
+        (new ModelsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/keys' || str_starts_with($path, '/api/keys/')) {
+        (new KeysRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/health' || str_starts_with($path, '/api/health/')) {
+        (new HealthRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/fallback' || str_starts_with($path, '/api/fallback/')) {
+        (new FallbackRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/profiles' || str_starts_with($path, '/api/profiles/')) {
+        (new ProfilesRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/analytics' || str_starts_with($path, '/api/analytics/')) {
+        (new AnalyticsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/media' || str_starts_with($path, '/api/media/')) {
+        (new MediaRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/embeddings' || str_starts_with($path, '/api/embeddings/')) {
+        (new EmbeddingsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/logs' || str_starts_with($path, '/api/logs/')) {
+        (new LogsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/conversations' || str_starts_with($path, '/api/conversations/')) {
+        (new ConversationsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/client-profiles' || str_starts_with($path, '/api/client-profiles/')) {
+        (new ClientProfilesRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/backups' || str_starts_with($path, '/api/backups/')) {
+        (new BackupsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/search' || str_starts_with($path, '/api/search/')) {
+        (new SearchRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/decisions' || str_starts_with($path, '/api/decisions/')) {
+        (new DecisionsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/cache' || str_starts_with($path, '/api/cache/')) {
+        (new CacheRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/compression' || str_starts_with($path, '/api/compression/')) {
+        (new CompressionRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/api/premium' || str_starts_with($path, '/api/premium/')) {
+        (new PremiumRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if (str_starts_with($path, '/api/')) {
+        (new AdminRoutes($db))->handle($req)->send();
+        return;
+    }
+
     // Gemini CLI / native Gemini wire surface.
     if ($path === '/v1beta' || str_starts_with($path, '/v1beta/')) {
         (new GeminiRoutes($db, new ProxyRoutes($db)))->handle($req);
+        return;
+    }
+
+    // Anthropic Messages API and the Responses API (inference auth, handled inside).
+    if ($path === '/v1/messages' || $path === '/v1/messages/count_tokens') {
+        (new AnthropicRoutes($db))->handle($req);
+        return;
+    }
+
+    if ($path === '/mcp') {
+        (new McpRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/v1/search') {
+        (new SearchInferenceRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/v1/audio/speech' || $path === '/v1/audio/transcriptions') {
+        (new AudioRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/v1/completions') {
+        (new CompletionsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/v1/moderations') {
+        (new ModerationsRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    if ($path === '/v1/responses') {
+        (new ResponsesRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    // Non-chat inference surfaces (inference auth, handled inside).
+    if ($path === '/v1/embeddings' || $path === '/v1/images/generations') {
+        (new InferenceMediaRoutes($db))->handle($req)->send();
+        return;
+    }
+
+    // Search engines / decision models a /v1 caller can pin (inference auth,
+    // handled inside each module).
+    if ($path === '/v1/search/engines') {
+        (new SearchRoutes($db))->handle($req)->send();
+        return;
+    }
+    if ($path === '/v1/decisions/models' || $path === '/v1/decisions' || $path === '/v1/systemone') {
+        (new DecisionsRoutes($db))->handle($req)->send();
         return;
     }
 
@@ -214,7 +413,7 @@ function route_api(\Freellmapi\Db\Db $db, string $method, string $path, Request 
     error_response('Not found', 'not_found', 404);
 }
 
-function serve_static(string $file): void
+function serve_static(string $file, string $mount = ''): void
 {
     $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
     $mime = [
@@ -241,6 +440,49 @@ function serve_static(string $file): void
     if ($ext === 'html') {
         header('Cache-Control: no-cache');
     }
+    if ($ext === 'html') {
+        echo adapt_spa_html((string) file_get_contents($file), $mount);
+        return;
+    }
     header('Content-Length: ' . (string) filesize($file));
     readfile($file);
+}
+
+/** The mount prefix normalize_path() stripped, or '' when the app is at / */
+function mount_prefix(Request $req): string
+{
+    return (string) ($GLOBALS['MOUNT'] ?? '');
+}
+
+/**
+ * Make the pre-built SPA work under ANY mount path without rebuilding it.
+ *
+ * The bundle is built with base '/', so its asset URLs and its API calls are
+ * absolute-root paths. Three things happen here, all at serve time:
+ *   - <base href="{mount}/"> so relative URLs resolve under the mount;
+ *   - root-absolute asset references are made relative, so the <base> applies;
+ *   - a fetch/XHR shim prefixes '/api' and '/v1' calls with the mount, which is
+ *     what makes the bundle's baked-in absolute API paths land correctly.
+ */
+function adapt_spa_html(string $html, string $mount): string
+{
+    $prefix = $mount === '' ? '' : $mount;
+    $shim = '<script>(function(){var M=' . json_encode($prefix) . ';window.__FLM_MOUNT__=M;'
+        . 'if(M){var h=window.location.origin+M+"/";var b=document.head.querySelector("base");'
+        . 'if(b){b.href=h;}else{b=document.createElement("base");b.href=h;document.head.insertBefore(b,document.head.firstChild);}}'
+        . 'if(!M)return;'
+        . 'function fix(u){return typeof u==="string"&&u.charAt(0)==="/"&&!u.startsWith(M+"/")&&(u==="/api"||u.startsWith("/api/")||u==="/v1"||u.startsWith("/v1/")||u.startsWith("/v1beta/")||u.startsWith("/livez")||u.startsWith("/readyz"))?M+u:u;}'
+        . 'var f=window.fetch;window.fetch=function(i,o){try{if(typeof i==="string"){i=fix(i);}else if(i&&i.url){var u=fix(i.url);if(u!==i.url){i=new Request(u,i);}}}catch(e){}return f.call(this,i,o);};'
+        . '})();</script>';
+
+    if ($prefix !== '') {
+        // Absolute-root asset references only resolve through <base> once relative.
+        $html = preg_replace('#(src|href)="/(?:[^"]*/)?(assets/|favicon\.svg|icons\.svg)#', '$1="$2', $html) ?? $html;
+    }
+    $base = '';
+
+    if (stripos($html, '<head>') !== false) {
+        return preg_replace('/<head>/i', '<head>' . $base . $shim, $html, 1) ?? $html;
+    }
+    return $base . $shim . $html;
 }

@@ -51,7 +51,14 @@ export default defineConfig(({ mode }) => {
   const serverPort = env.PORT ?? process.env.PORT ?? 3001
 
   return {
-    plugins: [react(), tailwindcss(), precompressAssets(path.resolve(import.meta.dirname, '../server/dist/web'))],
+    // `--mode nocompress` skips the .br/.gz siblings: a host that compresses on
+    // the fly (or the PHP deployment, which serves the files as-is) does not
+    // need them, and they double the artifact count.
+    plugins: [
+      react(),
+      tailwindcss(),
+      ...(mode === 'nocompress' ? [] : [precompressAssets(path.resolve(import.meta.dirname, '../server/dist/web'))]),
+    ],
     base: process.env.VITE_BASE ?? '/',
     envDir: path.resolve(import.meta.dirname, '..'),
     define: {
