@@ -437,8 +437,22 @@ function serve_static(string $file, string $mount = ''): void
     ][$ext] ?? 'application/octet-stream';
 
     header('Content-Type: ' . $mime);
+    if ($ext === 'css') {
+        // Font/asset URLs inside a stylesheet resolve against the stylesheet
+        // itself, so a root-absolute url(/assets/…) escapes the mount. Strip the
+        // leading slash path: the file already lives in <mount>/assets/.
+        echo preg_replace('#url\(/[^)]*/([^/)]+?)([?#][^)]*)?\)#', 'url($1$2)', (string) file_get_contents($file));
+        return;
+    }
     if ($ext === 'html') {
         header('Cache-Control: no-cache');
+    }
+    if ($ext === 'css') {
+        // Font/asset URLs inside a stylesheet resolve against the stylesheet
+        // itself, so a root-absolute url(/assets/…) escapes the mount. Strip the
+        // leading slash path: the file already lives in <mount>/assets/.
+        echo preg_replace('#url\(/[^)]*/([^/)]+?)([?#][^)]*)?\)#', 'url($1$2)', (string) file_get_contents($file));
+        return;
     }
     if ($ext === 'html') {
         echo adapt_spa_html((string) file_get_contents($file), $mount);
@@ -480,6 +494,11 @@ function adapt_spa_html(string $html, string $mount): string
         $html = preg_replace('#(src|href)="/(?:[^"]*/)?(assets/|favicon\.svg|icons\.svg)#', '$1="$2', $html) ?? $html;
     }
     $base = '';
+    if ($prefix !== '') {
+        $shim = '<script type="importmap">' . json_encode([
+            'imports' => ['/assets/' => $prefix . '/assets/'],
+        ]) . '</script>' . $shim;
+    }
 
     if (stripos($html, '<head>') !== false) {
         return preg_replace('/<head>/i', '<head>' . $base . $shim, $html, 1) ?? $html;
