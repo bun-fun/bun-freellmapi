@@ -201,6 +201,41 @@ function route_api(\Freellmapi\Db\Db $db, string $method, string $path, Request 
         json_response(['status' => 'ok', 'timestamp' => gmdate('c')]);
         return;
     }
+    // Operational status for uptime checks / orchestrators: truthful, and free
+    // of secrets (booleans and counts only).
+    if ($path === '/api/status' && $method === 'GET') {
+        $dbOk = true;
+        try {
+            $db->prepare('SELECT 1')->get();
+        } catch (\Throwable) {
+            $dbOk = false;
+        }
+        $models = 0;
+        $keys = 0;
+        if ($dbOk) {
+            try {
+                $models = (int) ($db->prepare('SELECT COUNT(*) AS n FROM models WHERE enabled = 1')->get()['n'] ?? 0);
+            } catch (\Throwable) {
+            }
+            try {
+                $keys = (int) ($db->prepare('SELECT COUNT(*) AS n FROM api_keys WHERE enabled = 1')->get()['n'] ?? 0);
+            } catch (\Throwable) {
+            }
+        }
+        json_response([
+            'status' => $dbOk ? 'ok' : 'unavailable',
+            'version' => getenv('FREEAPI_VERSION') ?: null,
+            'checks' => [
+                'db' => $dbOk,
+                'encryption_key' => \Freellmapi\Lib\Crypto::keyFingerprint() !== null,
+            ],
+            'models' => $models,
+            'keys' => $keys,
+            'time' => gmdate('c'),
+        ], $dbOk ? 200 : 503);
+        return;
+    }
+
     if ($path === '/livez' || $path === '/readyz') {
         json_response(['status' => 'ok']);
         return;
