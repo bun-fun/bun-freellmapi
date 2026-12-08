@@ -243,6 +243,7 @@ function route_api(\Freellmapi\Db\Db $db, string $method, string $path, Request 
             ],
             'models' => $models,
             'keys' => $keys,
+            'sessions' => $dbOk ? (int) ($db->prepare('SELECT COUNT(*) AS n FROM sessions WHERE expires_at_ms > ' . (int) round(microtime(true) * 1000))->get()['n'] ?? 0) : 0,
             'time' => gmdate('c'),
         ], $dbOk ? 200 : 503);
         return;
