@@ -229,6 +229,17 @@ function route_api(\Freellmapi\Db\Db $db, string $method, string $path, Request 
                 'db' => $dbOk,
                 'encryption_key' => \Freellmapi\Lib\Crypto::keyFingerprint() !== null,
                 'openssl_cli' => \Freellmapi\Lib\Password::opensslAvailable(),
+                'data_writable' => (function (): bool {
+                    try {
+                        $dir = cfg()->dataDir;
+                        $probe = $dir . '/.write-probe';
+                        $ok = @file_put_contents($probe, 'x') !== false;
+                        @unlink($probe);
+                        return $ok;
+                    } catch (\Throwable) {
+                        return false;
+                    }
+                })(),
             ],
             'models' => $models,
             'keys' => $keys,
