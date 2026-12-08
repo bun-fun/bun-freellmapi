@@ -21,6 +21,16 @@ function precompressAssets(outDir: string): Plugin {
     apply: 'build',
     closeBundle() {
       if (!fs.existsSync(outDir)) return
+      // Vite emits root-absolute /assets/… URLs inside the CSS (fonts, images).
+      // A stylesheet resolves them against itself, so they escape any mount
+      // prefix and 404 under a sub-path. Making them relative is both correct
+      // and deployment-agnostic.
+      for (const file of walk(outDir)) {
+        if (!file.endsWith('.css')) continue
+        const css = fs.readFileSync(file, 'utf8')
+        const rewritten = css.replace(/url\(\/assets\//g, 'url(')
+        if (rewritten !== css) fs.writeFileSync(file, rewritten)
+      }
       let count = 0
       let rawBytes = 0
       let brBytes = 0
@@ -46,6 +56,27 @@ function precompressAssets(outDir: string): Plugin {
   }
 }
 
+// Vite emits root-absolute /assets/… URLs inside the CSS (fonts, images). A
+// stylesheet resolves those against itself, so they escape any mount prefix and
+// 404 when the SPA is served under a sub-path. Relative URLs work everywhere.
+function relativizeCssAssets(outDir: string): Plugin {
+  return {
+    name: 'relativize-css-assets',
+    apply: 'build',
+    closeBundle() {
+      const assetsDir = path.join(outDir, 'assets')
+      if (!fs.existsSync(assetsDir)) return
+      for (const entry of fs.readdirSync(assetsDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.css')) continue
+        const file = path.join(assetsDir, entry.name)
+        const css = fs.readFileSync(file, 'utf8')
+        const rewritten = css.replace(/url\(\/assets\//g, 'url(')
+        if (rewritten !== css) fs.writeFileSync(file, rewritten)
+      }
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, path.resolve(import.meta.dirname, '..'), '')
   const serverPort = env.PORT ?? process.env.PORT ?? 3001
@@ -57,6 +88,7 @@ export default defineConfig(({ mode }) => {
     plugins: [
       react(),
       tailwindcss(),
+      relativizeCssAssets(path.resolve(import.meta.dirname, '../server/dist/web')),
       ...(mode === 'nocompress' ? [] : [precompressAssets(path.resolve(import.meta.dirname, '../server/dist/web'))]),
     ],
     base: process.env.VITE_BASE ?? '/',
