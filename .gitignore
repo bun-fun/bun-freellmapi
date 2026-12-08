@@ -28,3 +28,7 @@ monetization/
 
 # Local editor/tool state (permissions cache) — machine-specific, never committed
 .openclaude/
+
+# Local reverse-proxy config and its generated output — machine-specific
+Caddyfile
+out-cfg.json
