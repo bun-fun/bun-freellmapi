@@ -25,15 +25,39 @@ final class Password
     private const KEYLEN = 64;
     private const SALT_BYTES = 16;
 
+    /**
+     * Hash a password. The Bun-compatible scrypt form is used when the OpenSSL
+     * CLI can run; otherwise PHP's own argon2id takes over.
+     *
+     * Pure-PHP scrypt (the last-resort fallback) costs seconds per attempt on a
+     * shared host — hundreds of 16 MB salsa loops in userland — which reads as
+     * "login does nothing" to the operator. A native argon2id hash is
+     * milliseconds, and verify() understands both formats.
+     */
     public static function hash(string $password): string
     {
+        if (self::deriveViaOpenssl($password, random_bytes(self::SALT_BYTES), self::KEYLEN) === null) {
+            $native = password_hash($password, self::nativeAlgorithm());
+            if (is_string($native) && $native !== '') {
+                return $native;
+            }
+        }
         $salt = random_bytes(self::SALT_BYTES);
         $dk = self::derive($password, $salt, self::KEYLEN);
         return 'scrypt$' . bin2hex($salt) . '$' . bin2hex($dk);
     }
 
+    private static function nativeAlgorithm(): string|int
+    {
+        return defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT;
+    }
+
     public static function verify(string $password, string $stored): bool
     {
+        // Native argon2/bcrypt hash (written when the OpenSSL CLI is missing).
+        if (str_starts_with($stored, '$argon2') || str_starts_with($stored, '$2y$')) {
+            return password_verify($password, $stored);
+        }
         $parts = explode('$', $stored);
         if (count($parts) !== 3 || $parts[0] !== 'scrypt') {
             return false;
@@ -96,6 +120,11 @@ final class Password
             return null;
         }
         return hex2bin($hex) ?: null;
+    }
+
+    public static function opensslAvailable(): bool
+    {
+        return self::opensslBinary() !== null;
     }
 
     private static function opensslBinary(): ?string

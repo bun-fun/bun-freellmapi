@@ -228,6 +228,7 @@ function route_api(\Freellmapi\Db\Db $db, string $method, string $path, Request 
             'checks' => [
                 'db' => $dbOk,
                 'encryption_key' => \Freellmapi\Lib\Crypto::keyFingerprint() !== null,
+                'openssl_cli' => \Freellmapi\Lib\Password::opensslAvailable(),
             ],
             'models' => $models,
             'keys' => $keys,

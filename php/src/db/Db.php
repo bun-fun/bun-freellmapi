@@ -146,14 +146,21 @@ final class Db
     }
 
     /**
-     * Provision the dashboard account from ADMIN_PASSWORD on a fresh install,
-     * mirroring the TS server's env-driven bootstrap. Without the env var the
-     * UI's first-run /setup flow owns account creation.
+     * Provision the dashboard account from ADMIN_PASSWORD on a fresh install.
+     *
+     * Opt-in on purpose: a fresh database must open on the first-run SETUP
+     * page, so one ADMIN_PASSWORD in an .env uploaded from another machine no
+     * longer creates an account the operator never asked for. Set
+     * FREEAPI_PROVISION_ADMIN=1 to restore the old auto-provisioning.
      */
     private function ensureAdmin(): void
     {
         $count = (int) $this->prepare('SELECT COUNT(*) AS cnt FROM users')->get()['cnt'];
         if ($count > 0) {
+            return;
+        }
+        $optIn = getenv('FREEAPI_PROVISION_ADMIN');
+        if ($optIn === false || !in_array(strtolower(trim((string) $optIn)), ['1', 'true', 'on', 'yes'], true)) {
             return;
         }
         $password = getenv('ADMIN_PASSWORD');
