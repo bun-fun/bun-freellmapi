@@ -89,6 +89,14 @@ if ($method === 'GET' && !is_api_path($path)) {
             serve_static($realCandidate, mount_prefix($req));
             return;
         }
+        // A direct hit on the front controller (or the SPA entry) serves the app.
+        if (basename($path) === 'index.php') {
+            $index = $webRoot . '/index.html';
+            if (is_file($index)) {
+                serve_static($index, mount_prefix($req));
+                return;
+            }
+        }
         // SPA fallback for extension-less routes.
         if (!str_contains(basename($path), '.')) {
             $index = $webRoot . '/index.html';

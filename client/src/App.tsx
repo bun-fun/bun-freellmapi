@@ -489,7 +489,9 @@ function App() {
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
         <I18nProvider>
-          <BrowserRouter basename={import.meta.env.BASE_URL}>
+          {/* The build base is /; when the SPA is mounted under a prefix the
+              server injects window.__FLM_MOUNT__, which is the real basename. */}
+          <BrowserRouter basename={(window as unknown as { __FLM_MOUNT__?: string }).__FLM_MOUNT__ || import.meta.env.BASE_URL}>
             <AuthGate>
               {/* Column, so a full-bleed route can claim the height the navbar
                   leaves without anyone having to know how tall the navbar is.
