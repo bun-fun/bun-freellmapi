@@ -49,6 +49,16 @@ final class Request
             }
         }
 
+        // Apache under CGI/FastCGI may drop Authorization from $_SERVER even
+        // with CGIPassAuth; getallheaders() reads the raw request either way.
+        if (function_exists('getallheaders')) {
+            foreach ((array) getallheaders() as $name => $value) {
+                if (is_string($name) && is_string($value) && !isset($headers[strtolower($name)])) {
+                    $headers[strtolower($name)] = $value;
+                }
+            }
+        }
+
         $raw = file_get_contents('php://input');
         if ($raw === false) {
             $raw = '';
