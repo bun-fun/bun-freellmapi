@@ -24,10 +24,21 @@ final class AuthRoutes
         if ($path === '/api/auth/status' && $req->isMethod('GET')) {
             $count = (int) $this->db->prepare('SELECT COUNT(*) AS cnt FROM users')->get()['cnt'];
             $user = Auth::sessionUser($this->db, $req);
+            // Diagnostics: shows what PHP actually received. A token the browser
+            // sent but Apache stripped looks identical to "never logged in"
+            // otherwise. The prefix is the client's own credential echoed back.
+            $token = $req->bearer();
             return Response::json([
                 'needsSetup' => $count === 0,
                 'authenticated' => $user !== null,
                 'email' => $user['email'] ?? null,
+                'auth' => [
+                    'headerPresent' => $token !== null && $token !== '',
+                    'scheme' => $req->header('authorization') !== null ? 'authorization' : ($req->header('x-api-key') !== null ? 'x-api-key' : null),
+                    'tokenPrefix' => $token !== null && $token !== '' ? substr($token, 0, 8) : null,
+                    'tokenLength' => $token === null ? 0 : strlen($token),
+                    'sessionCount' => (int) ($this->db->prepare('SELECT COUNT(*) AS n FROM sessions')->get()['n'] ?? 0),
+                ],
             ]);
         }
 
