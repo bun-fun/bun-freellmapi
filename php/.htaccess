@@ -2,8 +2,14 @@
 # Works at the web root and under any sub-directory: RewriteBase is not needed
 # because Apache matches the rules relative to this directory.
 
+# The dashboard authenticates with a Bearer token, and Apache under CGI/FastCGI
+# strips the Authorization header before PHP sees it unless it is forwarded
+# explicitly. Without this every authenticated request arrives anonymous.
+CGIPassAuth On
 <IfModule mod_rewrite.c>
     RewriteEngine On
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule ^ - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
 
     # Real files (assets, favicon, …) are served as-is.
     RewriteCond %{REQUEST_FILENAME} -f
