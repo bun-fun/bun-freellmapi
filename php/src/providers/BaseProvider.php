@@ -135,27 +135,47 @@ final class OpenAICompatProvider extends BaseProvider
             return strlen($chunk);
         });
 
-        $multi = curl_multi_init();
-        curl_multi_add_handle($multi, $ch);
+        $canMulti = function_exists('curl_multi_init')
+            && function_exists('curl_multi_exec')
+            && function_exists('curl_multi_select')
+            && function_exists('curl_multi_add_handle')
+            && function_exists('curl_multi_remove_handle')
+            && function_exists('curl_multi_close');
 
         try {
-            $running = 0;
-            do {
-                $mrc = curl_multi_exec($multi, $running);
+            if ($canMulti) {
+                $multi = curl_multi_init();
+                curl_multi_add_handle($multi, $ch);
+
+                $running = 0;
+                do {
+                    $mrc = curl_multi_exec($multi, $running);
+                    while (count($frameQueue) > 0) {
+                        yield array_shift($frameQueue);
+                    }
+                    if ($running > 0) {
+                        curl_multi_select($multi, 1.0);
+                    }
+                    if ($mrc !== CURLM_OK && $mrc !== CURLM_CALL_MULTI_PERFORM) {
+                        break;
+                    }
+                } while ($running > 0);
+
+                // Drain whatever the last chunk left queued or terminated.
                 while (count($frameQueue) > 0) {
                     yield array_shift($frameQueue);
                 }
-                if ($running > 0) {
-                    curl_multi_select($multi, 1.0);
-                }
-                if ($mrc !== CURLM_OK && $mrc !== CURLM_CALL_MULTI_PERFORM) {
-                    break;
-                }
-            } while ($running > 0);
 
-            // Drain whatever the last chunk left queued or terminated.
-            while (count($frameQueue) > 0) {
-                yield array_shift($frameQueue);
+                curl_multi_remove_handle($multi, $ch);
+                curl_multi_close($multi);
+            } else {
+                // Shared hosts sometimes disable curl_multi_*. Fall back to a
+                // blocking exec: frames are collected by WRITEFUNCTION and
+                // yielded once the response completes (no live streaming).
+                curl_exec($ch);
+                while (count($frameQueue) > 0) {
+                    yield array_shift($frameQueue);
+                }
             }
 
             $status = $status ?: (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
@@ -169,8 +189,6 @@ final class OpenAICompatProvider extends BaseProvider
                 throw $this->httpError($status, $errorBody, '');
             }
         } finally {
-            curl_multi_remove_handle($multi, $ch);
-            curl_multi_close($multi);
             curl_close($ch);
         }
     }

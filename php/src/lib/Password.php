@@ -87,6 +87,9 @@ final class Password
     /** Native scrypt via the OpenSSL CLI. Returns null when unavailable. */
     private static function deriveViaOpenssl(string $password, string $salt, int $dkLen): ?string
     {
+        if (!function_exists('proc_open') || !function_exists('proc_close')) {
+            return null;
+        }
         $binary = self::opensslBinary();
         if ($binary === null) {
             return null;
@@ -135,6 +138,9 @@ final class Password
             return $binary;
         }
         $resolved = true;
+        if (!function_exists('proc_open') || !function_exists('proc_close')) {
+            return null;
+        }
         $candidates = [];
         $env = getenv('OPENSSL_BINARY');
         if ($env !== false && $env !== '') {
